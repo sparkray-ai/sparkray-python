@@ -9,7 +9,7 @@ description = "Official Python client for SparkRay — image, video, audio and t
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
-authors = [{ name = "Sonovista Technology Limited" }]
+authors = [{ name = "SparkRay" }]
 keywords = ["sparkray", "image-generation", "video-generation", "text-to-speech", "speech-to-text", "ai", "api-client"]
 classifiers = [
   "Development Status :: 4 - Beta",
