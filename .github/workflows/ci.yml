@@ -28,10 +28,12 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
+      - name: Install
+        run: python -m pip install -e .
       - run: python -m unittest discover -s tests -p 'test_*.py' -v
       - name: Contract drift
-        # Compares against the public contract and needs no credentials - this repository is
-        # public and must not hold a token that can read a private one.
+        # Checks the package constants against the pinned contract, offline. The live comparison
+        # (--live) is an explicit opt-in: tests and CI never depend on the network.
         run: python scripts/check_contract.py
       - name: README examples
         # A broken README example turns no test red - the library is correct and only the docs are

@@ -23,6 +23,7 @@ jobs:
       # Re-run the full verification before releasing. Bumping a version without running the tests
       # means pushing something unverified to a place it cannot be recalled from - a PyPI version
       # number, once used, can never be reused.
+      - run: python -m pip install -e .
       - run: python -m unittest discover -s tests -p 'test_*.py'
       - run: python scripts/check_contract.py
       - run: pipx run build

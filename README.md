@@ -10,288 +10,303 @@
 
 ---
 
-One endpoint in front of the whole SparkRay catalogue — image, video, audio (speech, music and
-transcription) and text models — billed in USD per request rather than in credits. Media generation
-is asynchronous and quotable before you spend; text models speak the OpenAI, Anthropic and Gemini
-wire formats.
+SparkRay runs image, video, audio and text models behind one API, billed in USD, pay as you go.
+This package is a typed client for it: quote a task for free, run it with a spend ceiling, wait for
+the result, stream text, upload files, keep assets, and verify webhooks. Sync and async clients
+behave the same. Python 3.11+, standard library only.
+
+## Install
+
+The package is not on PyPI yet. Install it from the source repository:
 
 ```bash
-pip install sparkray
+pip install "git+https://github.com/sparkray-ai/sparkray-python.git"
 ```
 
-Requires Python 3.11+. **No runtime dependencies**: this package goes into your dependency tree, and
-every constraint it adds is one more chance of a conflict.
+or work from a clone:
 
-## Generate something
-
-```python
-import os, uuid
-from sparkray import SparkRayClient, output_assets
-
-client = SparkRayClient()  # reads SPARKRAY_API_KEY from the environment
-
-model = client.get_model("MODEL_ID_FROM_CATALOG")     # copy a real id from list_models()
-quote = client.quote_task(model=model["model"], input_data={"prompt": "a lantern in fog"})
-print(quote["estimatedCost"], quote["maxCharge"])      # decide before you spend
-
-task = client.create_task(
-    model=model["model"],
-    input_data={"prompt": "a lantern in fog"},
-    idempotency_key=str(uuid.uuid4()),
-    quote_id=quote["quoteId"],
-    expected_cost=quote["estimatedCost"],
-)
-final = client.wait_for_terminal(task["taskId"])
-for asset in output_assets(final):                     # module-level helper, not a method
-    print(asset["url"])
+```bash
+git clone https://github.com/sparkray-ai/sparkray-python.git
+cd sparkray-python
+pip install -e .
 ```
 
-Build the `input` from that model's own `inputSchema` — every model has different fields, and
-`list_models(include_schema=True)` returns them.
+After the first registry release, `pip install sparkray` will work too.
 
-## Start from a local file
+Create a key in the SparkRay Console and export it; the client reads it from the environment:
 
-Image-to-video, face swap, image editing, lip sync and transcription all need your material on our
-side first. Upload returns a `sparkray://` URI; that is what goes into `input`. Images (JPEG, PNG,
-WebP, GIF) go up to 10 MiB; video (MP4, WebM), audio (MP3, WAV) and reference documents (PDF,
-Word, Excel, PowerPoint, Keynote, Pages, Numbers, plain text, Markdown) up to 90 MiB; LoRA weights
-(a `.safetensors` file, sent as `application/octet-stream`, for `loras[].path`) up to 2 GiB. For a
-file that large, raise `upload_timeout_seconds` on the client above its ten-minute default.
-
-```python
-uploaded = client.upload_file("/path/to/reference.png")
-task = client.create_task(
-    model="MODEL_ID_FROM_CATALOG",
-    input_data={"image": uploaded["uri"], "prompt": "slow dolly in"},
-    idempotency_key=str(uuid.uuid4()),
-)
+```bash
+export SPARKRAY_API_KEY="sk-sr-..."
 ```
 
-An upload's URI lasts one day. To keep a file for later requests, save it to the
-[asset library](#asset-library).
+## 1. Check the connection (free, read-only)
 
-## Asset library
-
-Files you use again and again — a character portrait, a style reference, a voice sample — belong in
-your asset library: each saved file gets a stable `uri` of the form `sparkray://a/<id>` that works in
-any media field of model inputs sent with keys of the same workspace, until it is deleted. The
-library never hands out a public or permanent link.
-
-The key decides the library. A key created in your personal workspace reaches your personal library;
-a key created in a team workspace, by any member, reaches that team's shared library and never
-anyone's personal one. With a team key, what may change follows the current role of the member who
-created it: owner and admin can save, rename, favorite and delete anything; developer can save, and
-rename, favorite or delete what they saved; billing and readonly can only read and use assets.
+Listing model IDs needs no key permission and costs nothing.
 
 ```python
 from sparkray import SparkRayClient
 
-client = SparkRayClient()
-
-# Save the first output of one of your successful tasks (with a team key, one of the team's).
-# source="url" with url=..., and source="upload" with file_id=..., work the same way. The required
-# Idempotency-Key is added for you.
-hero = client.assets.create(source="task_output", task_id="job_...", index=0, name="Hero portrait")
-
-# Or upload a local file and save it in one call; the name defaults to the file name.
-voice = client.assets.upload_file("./voice-sample.wav")
-
-# Later, in any request: the uri goes where the model's schema expects a file.
-input_data = {"prompt": "Slow push-in, light rain", "image_url": hero["uri"]}
-
-# Every saved image, newest first, across all pages.
-for asset in client.assets.iter_all(kind="image", q="portrait"):
-    print(asset["uri"], asset["name"], asset["bytes"])
+client = SparkRayClient()  # reads SPARKRAY_API_KEY
+models = client.list_model_ids()
+for model in models["data"][:10]:
+    print(model["id"])
 ```
 
-| Method | Returns |
-| --- | --- |
-| `assets.create(source=..., task_id=, key=, index=, file_id=, url=, name=, idempotency_key=)` | The saved asset: `id`, `uri`, `name`, `kind`, `bytes`, `favorite`, `model`, `previewUrl`, … |
-| `assets.upload_file(path, name=, content_type=)` | Uploads with `upload_file`, then saves; the saved asset |
-| `assets.list(kind=, source=, q=, favorite=, collection_id=, entity_id=, sort=, cursor=, limit=)` | One page: `items`, `nextCursor` (absent on the last page) |
-| `assets.iter_all(...)` | An iterator over every matching asset, with the same filters as `list` |
-| `assets.get(asset_id)` | One asset with a fresh `previewUrl` |
-| `assets.update(asset_id, name=, favorite=)` | The updated asset; only the fields you pass change, the `uri` stays the same |
-| `assets.delete(asset_id)` | `{"id": ..., "deleted": True}`; the `uri` stops working at once |
-| `assets.usage()` | `scope` (which library, role, `canWrite`, `canTopUp`), plan, usage |
-| `assets.characters.list(asset_id=, cursor=, limit=)` / `iter_all(...)` | Characters, newest first: `id`, `name`, `note`, `cover`, `assets` (the images in order), `count` |
-| `assets.characters.get(character_id)` | One character with its images in order |
+`python examples/check_connection.py` does the same from a clone.
 
-- `asset_id` may be the bare `ast_…` id or the `sparkray://a/…` reference. An empty id, a blank filter
-  or an unknown `sort` raises `ValueError` before anything is sent.
-- `source` takes one value or a list of them (`task_output`, `upload`, `url`). `favorite=True` lists
-  only favorites and `favorite=False` only the rest; leave it as `None` for both.
-- `sort` is `recent` (the default, newest first), `oldest`, `name` or `size`. A `nextCursor` only
-  works with the `sort` it came from; sending it with another one fails with `400`, which is raised
-  as-is and not retried. `iter_all` keeps your filters and `sort` on every page.
-- Saving the same task output, upload or URL again returns the asset you already have. Pass your own
-  `idempotency_key` to replay a save safely after an uncertain response, for example across a
-  restart.
-- `previewUrl` is a private preview signed for at most 20 minutes. Show it; store `uri`.
-- Storage unlocks with the owner's lifetime top-ups, and the owner's personal and team libraries
-  share one allowance. `assets.usage()` reports the whole allowance; with a team key whose creator
-  is not the owner, `scope.canTopUp` is false and `lifetimeTopupUsd` and `topupToNextTierUsd` are
-  omitted, so read both with `.get`.
-- A refused call raises `SparkRayApiError` with a `reason`: `asset_library_locked`,
-  `asset_library_full` and `asset_file_too_large` (400, plan limits — read `assets.usage()` for the
-  numbers), `asset_daily_limit` (429, resets at 00:00 UTC, with `retry_after_seconds`),
-  `asset_storage_full` (503, temporary), `asset_permission_denied` (403, the team role does not
-  allow this change), `asset_workspace_forbidden` (403, this key cannot reach that library, for
-  example because its creator left the team) and `asset_entity_name_taken` (409, a character with
-  that name already exists). The set, which matches the contract, is exported as
-  `ASSET_ERROR_REASONS`; `reason` carries any other value the server sends unchanged, so keep a
-  default branch.
+## 2. Quote (free, reserves nothing)
+
+Pick a model ID from the list. Each model has its own `input` fields: read them from the model's
+`inputSchema` (`client.get_model(model_id)`).
 
 ```python
-from sparkray import SparkRayApiError
+from sparkray import check_quote
+
+MODEL = "publisher/model/text-to-image"  # replace with an ID printed in step 1
+input_data = {"prompt": "a lighthouse at dusk"}  # fields follow the model's inputSchema
+
+quote = client.quote_task(model=MODEL, input_data=input_data)
+check = check_quote(quote, max_cost_usd="0.50")
+print("would reserve", quote["amountUsd"], "USD; worst case", check.worst_case_usd, "USD")
+```
+
+A quote is an estimate for this exact input, not a locked price. `amountUsd` is what a create would
+reserve; some models also return `maxAmountUsd`, the worst case. `check_quote` raises
+`SparkRayQuoteUnusableError` when the quote carries no usable amount, and
+`SparkRayBudgetExceededError` when the worst case is above your ceiling.
+
+`python examples/quote.py MODEL_ID` quotes from a clone.
+
+## 3. Run it (paid)
+
+`run` quotes, checks the quote against `max_cost_usd`, creates the task with `expectedCost` set to
+the quoted amount, and waits for the result. If the price rises between the quote and the create,
+the server refuses and `SparkRayPriceChangedError` is raised: nothing is created and nothing is
+resubmitted.
+
+```python
+from sparkray import output_urls
+
+task = client.run(model=MODEL, input_data=input_data, max_cost_usd="0.50")
+print(task["state"], task["cost"], "USD", "charged" if task["settled"] else "reserved")
+for url in output_urls(task):
+    print(url)
+```
+
+`python examples/guarded_run.py MODEL_ID --max-cost 0.50` shows the quote and stops; add
+`--yes-spend` to create the task.
+
+The same flow, step by step:
+
+```python
+import uuid
+
+key = str(uuid.uuid4())  # one key per logical create; keep it until you know the outcome
+created = client.create_task(
+    model=MODEL,
+    input_data=input_data,
+    idempotency_key=key,
+    expected_cost=quote["amountUsd"],
+)
+task = client.wait_for_terminal(created["taskId"], raise_on_failure=True)
+```
+
+`create_task` answers as soon as the task is accepted; `estimatedCost` is the amount reserved, not
+the final charge. A task's `cost` is the reservation while `settled` is false and the final charge
+once it is true.
+
+## 4. Results
+
+Outputs are model-specific JSON. Read them through the helpers instead of indexing `output`:
+
+```python
+from sparkray import output_assets, output_text
+
+print(output_text(task))          # a text answer, or None
+for asset in output_assets(task):  # objects of output.assets, or []
+    print(asset.get("key"), asset.get("url"))
+link = client.create_download_url(task["taskId"])  # a fresh short-lived link to the first output
+```
+
+Output URLs are short-lived: show or download them, never store them. "Terminal" and "downloadable"
+are separate facts: a finished task's outputs may already be expired or purged (`contentState`).
+`purge_task(task_id)` permanently removes a finished task's inputs and outputs; billing records stay.
+There is no cancel.
+
+## 5. Errors and retries
+
+Every API failure raises a subclass of `SparkRayApiError` with `status`, `code`, `type`,
+`message`, `reason`, `request_id` and `retry_after_seconds`, whichever dialect the endpoint uses.
+Quote `request_id` to support. Branch on the class:
+
+```python
+from sparkray import (
+    SparkRayInsufficientBalanceError,
+    SparkRayMissingCapabilityError,
+    SparkRayPriceChangedError,
+    SparkRayWaitTimeoutError,
+)
 
 try:
-    client.assets.create(source="url", url="https://example.com/still.png")
-except SparkRayApiError as error:
-    if error.reason != "asset_library_full":
-        raise
-    usage = client.assets.usage()
-    next_tier = (usage.get("nextTier") or {}).get("name", "none")
-    print(f"Full on {usage['tier']['name']}; next plan: {next_tier}")
+    task = client.run(model=MODEL, input_data=input_data, max_cost_usd="0.50")
+except SparkRayPriceChangedError:
+    print("the price went up; quote again and decide")
+except SparkRayInsufficientBalanceError as error:
+    print("add funds:", error.recovery)
+except SparkRayMissingCapabilityError as error:
+    print(error.recovery)  # names the permission the key lacks
+except SparkRayWaitTimeoutError as error:
+    # The task keeps running and is billed normally. Resume; never resubmit.
+    task = client.wait_for_terminal(error.task_id)
 ```
 
-### Favorites, folders and characters
+| Class | When |
+| --- | --- |
+| `SparkRayAuthenticationError` | 401: missing, unknown, revoked or expired key |
+| `SparkRayMissingCapabilityError`, `SparkRayModelNotAllowedError`, `SparkRayIpNotAllowedError` | 403: the key lacks a permission, may not run that model, or does not accept this IP |
+| `SparkRayInsufficientBalanceError`, `SparkRaySpendCapExceededError` | 402 |
+| `SparkRayNotFoundError` | 404, including a task created by another key |
+| `SparkRayPriceChangedError`, `SparkRayIdempotencyConflictError`, `SparkRayConflictError` | 409 |
+| `SparkRayGoneError` | 410: the output is no longer available |
+| `SparkRayRateLimitError`, `SparkRayConcurrencyLimitError` | 429; the second means too many active tasks |
+| `SparkRayServerError`, `SparkRayPricingUnavailableError` | 5xx; the second is a 503 on pricing |
+| `SparkRayConnectionError`, `SparkRayTimeoutError` | no response, or a local timeout |
+| `SparkRayQuoteUnusableError`, `SparkRayBudgetExceededError` | the spend guard refused locally; nothing was sent |
+| `SparkRayWaitTimeoutError` | waiting ran out of time; carries `task_id` |
+| `SparkRayTaskFailedError` | a task ended `failed`, `expired` or `canceled` (with `raise_on_failure` or `run`) |
+| `SparkRayStreamError`, `SparkRayStreamInterruptedError` | a stream failed after it started |
+| `SparkRayWebhookError` | a delivery failed verification; `reason` says why |
 
-Every asset has a `favorite` flag; in a team library everyone sees the same favorites. Folders
-(collections in the API) and characters are created and arranged on the Assets page of the web app;
-the API reads them. Each asset also carries `model` and `modelName`, the model that generated it
-(empty strings for uploads and links).
+Automatic retries are bounded (2 by default, `max_retries=`), with exponential backoff and jitter.
+Reads, quotes, purges and creates are retried on network errors, 429 and 5xx; other 4xx never are.
+A create is retried only under its idempotency key, so a retry returns the original task instead of
+a second one. A `Retry-After` is honoured; one longer than 60 seconds is raised instead of slept
+through. Too many active tasks is raised at once: it clears when a running task finishes. Streams
+are never retried, because a retry is a second paid request.
+
+While a task's `errorCode` is `review_pending` (and it is not terminal), the submission is being
+verified: the task exists, so keep polling and never resubmit. `wait_for_terminal` does that.
+
+## 6. Webhooks
+
+Pass `webhook_url` (public HTTPS) to `create_task` or `run` to receive `task.succeeded` /
+`task.failed`. Verify every delivery against the raw request body before acting on it:
 
 ```python
-# Mark a favorite, then list only favorites in one folder, A to Z.
-client.assets.update(hero["uri"], favorite=True)
-page = client.assets.list(favorite=True, collection_id="col_...", sort="name")
+import os
 
-# A character is a named, ordered set of images. Put its images, in order, into the model's
-# reference image field (get_model shows which field takes a list of images).
-mia = client.assets.characters.get("ety_...")
-references = [image["uri"] for image in mia["assets"]]  # ["sparkray://a/ast_...", ...]
+from sparkray import SparkRayWebhookError, verify_webhook
+
+seen_deliveries = set()
+
+
+def handle_webhook(raw_body: bytes, headers: dict[str, str]) -> int:
+    try:
+        delivery = verify_webhook(
+            raw_body=raw_body,  # the exact bytes received, before any JSON parsing
+            headers=headers,
+            secret=os.environ["SPARKRAY_WEBHOOK_SECRET"],
+        )
+    except SparkRayWebhookError:
+        return 400
+    if delivery["delivery_id"] in seen_deliveries:  # deliveries may repeat
+        return 200
+    seen_deliveries.add(delivery["delivery_id"])
+    print(delivery["event"], delivery["task_id"])
+    return 200
 ```
 
-An unknown folder, and an unknown character, both fail with `404`. Characters used to be called
-personas: existing `sparkray://p/<id>` references keep resolving to the same images, in your personal
-library only; new code should use the `sparkray://a/` references a character lists.
+`verify_webhook` checks `X-SparkRay-Signature: v1=<hex>` (HMAC-SHA256 of
+`"<X-SparkRay-Timestamp>.<raw body>"`) in constant time, also accepts
+`X-SparkRay-Previous-Signature` during a secret rotation, and rejects timestamps more than 300
+seconds away. Answer 2xx fast and treat the webhook as a hint: `get_task` returns the authoritative
+record. `examples/webhook_receiver.py` is a complete standard-library receiver.
 
-See the asset library guide:
-[organizing](https://sparkray.ai/docs/media#asset-library-organize) and
-[characters](https://sparkray.ai/docs/media#asset-library-characters).
+## 7. Spend safety
 
-## Results that are not files
+- Quote first; it is free and reserves nothing. Run paid work through `run(max_cost_usd=...)` or send
+  the quoted `amountUsd` as `expected_cost`.
+- No usable quote means no task: a missing, empty, zero or malformed amount fails closed, and so
+  does a quote that could not be fetched (`SparkRayPricingUnavailableError`).
+- A price change is never accepted for you. Quote again, decide, and create with a new idempotency
+  key (the request changed).
+- Keep one idempotency key per logical create and reuse it for every resend of that create,
+  including after a timeout. A fresh key turns an unknown outcome into a second paid task.
+- Amounts are decimal strings; compare them with `decimal.Decimal` (`parse_usd`), never floats.
+- A task that succeeds is charged even if the result disappoints.
 
-Most models return files in `output.assets`. Chat and transcription answer in text instead, so read
-results through the helpers rather than indexing `output` directly — a successful task may simply
-not have the key you reached for.
+## More of the API
 
 ```python
-from sparkray import output_text, output_transcript
+# Text, streamed as chat-completion chunks.
+with client.stream(model="publisher/model/chat", input_data={
+    "messages": [{"role": "user", "content": "Say hello"}],
+}) as stream:
+    for chunk in stream:
+        pass
+    print(stream.text)
 
-final = client.wait_for_terminal(task["taskId"])
-print(output_text(final))                         # the plain transcript, or None
-transcript = output_transcript(final)             # timed words and detected language, when returned
-if transcript:
-    for word in transcript.get("words", []):
-        print(word["start"], word["end"], word["text"])
+# Upload a local file; put its uri into the model input field that takes a file.
+uploaded = client.upload_file("photo.png")
+print(uploaded["uri"])  # sparkray://f/..., valid for at most 24 hours
+
+# Keep it in the asset library for later requests.
+saved = client.assets.create(source="upload", file_id=uploaded["fileId"], name="Reference")
+print(saved["uri"])  # sparkray://a/..., works until the asset is deleted
+
+# Your tasks, newest first, across pages; balance and usage in USD.
+for listed in client.iter_tasks(state=["succeeded", "failed"], limit=50):
+    print(listed["taskId"], listed["state"], listed["cost"])
+print(client.get_balance()["available"])
+print(client.get_usage(from_date="2026-12-01")["totalSpend"])
 ```
 
-To keep a task's outputs and prompt for less time than your account setting, pass
-`retention_seconds` to `create_task`. It can only shorten retention; the value that applied comes back
-in the task's `retention`.
+Each call needs the matching key permission: `run_models` (quote, create, retry, stream, upload),
+`read_tasks` (read, list, download links), `purge_tasks`, `read_balance`, `read_usage`,
+`read_assets` and `manage_assets`. A key only sees the tasks it created.
 
-## Webhooks
-
-`verify_webhook` is a module-level function, so a request handler can use it without building a
-client. It compares in constant time and checks the timestamp only after the signature is valid.
+The async client has the same methods:
 
 ```python
-from sparkray import verify_webhook
+import asyncio
 
-delivery = verify_webhook(
-    raw_body=request.body,                      # the exact bytes, before any parsing
-    signature=request.headers["X-Webhook-Signature"],
-    timestamp=request.headers["X-Webhook-Timestamp"],
-    payload_version=request.headers["X-Webhook-Payload-Version"],
-    secret=os.environ["SPARKRAY_WEBHOOK_SECRET"],
-)
+from sparkray import AsyncSparkRayClient
+
+
+async def main() -> None:
+    async with AsyncSparkRayClient() as client:
+        models = await client.list_model_ids()
+        print(len(models["data"]), "models")
+        async for listed in client.iter_tasks(limit=20):
+            print(listed["taskId"])
+
+
+asyncio.run(main())
 ```
 
-Verify the raw bytes. Re-serialising the parsed JSON changes them, and the signature will never match.
+Text models are also reachable through OpenAI-compatible endpoints under
+`https://api.sparkray.ai/v1` (chat completions, responses, messages, embeddings, speech, images,
+videos) with the same key.
 
-## Two things that will save you money
+Never ship a key inside a browser, mobile or desktop app; call SparkRay from your server.
 
-**Keep one idempotency key per submission.** Reuse it for every resend of that submission, including
-after a timeout or a dropped connection. A lost response does not prove the task was not created — a
-fresh key turns an unknown outcome into a second paid task.
+## Troubleshooting
 
-**A task that succeeds is charged, even if the result disappoints.** Quote first when the price
-matters; `quote_task` reserves nothing.
-
-## What this package does not do
-
-**Text models.** They speak the OpenAI, Anthropic and Google Gemini wire formats, so the official
-libraries for those already work — point them at `https://api.sparkray.ai/v1` with the same key.
-Wrapping them here would add nothing.
-
-Some chat models also read images, video and audio. An `audio_url` part accepts only an uploaded
-file, and video is reliable only as one (a public video URL works only if the model's provider can
-fetch it), so upload with this package and send the URI through the OpenAI library:
-
-```python
-from openai import OpenAI
-
-clip = client.upload_file("/path/to/clip.mp4")
-llm = OpenAI(base_url="https://api.sparkray.ai/v1", api_key=os.environ["SPARKRAY_API_KEY"])
-answer = llm.chat.completions.create(
-    model="google/gemini-3.7-flash/chat",
-    messages=[{"role": "user", "content": [
-        {"type": "text", "text": "What happens in this clip?"},
-        {"type": "video_url", "video_url": {"url": clip["uri"]}},
-    ]}],
-)
-print(answer.choices[0].message.content)
-```
-
-Which parts a model takes (`image_url`, `video_url`, `audio_url`, `input_audio`) is listed in its
-`inputSchema`; a part it does not list is refused with `400` and nothing is charged. The uploaded
-video and audio in one chat request may total 14 MB, well under the 90 MiB upload ceiling.
-
-**Browser, mobile and desktop apps.** Never ship this key inside an application: a key compiled into
-a client is a public key. Call from your server, or put
-`@sparkray/proxy` in front.
-
-## Errors
-
-Every failure raises `SparkRayApiError` with `status`, `code`, `request_id`, `retry_after_seconds` and,
-when the server sends one, `reason` (see [Asset library](#asset-library)). Branch on `code` or
-`reason`, never on the message text — messages are translated, codes are not.
-
-`503` is shared by three different business codes, so reading the HTTP status alone is not enough:
-
-| code | meaning | what to do |
-| --- | --- | --- |
-| `40003` | uploaded bytes do not match their ticket | upload again |
-| `40004` | no deployment serves that parameter combination | change the parameter named in the message |
-| `40310` | the account has not verified its email address | open the verification link, then call again |
-| `40901` | the price moved before the task was created | quote again, keep the same idempotency key |
-| `503` | a dependency is briefly unavailable | back off by `Retry-After` |
-| `50301` | the model has no usable deployment or price right now | do not hammer; refresh the catalogue |
-| `50302` | a synchronous generation failed upstream and was refunded | retry with a **new** idempotency key |
-
-`err.recovery` carries the same guidance at runtime.
-
-Retryable failures are retried with backoff inside one request's timeout. When the server's
-`Retry-After` is longer than what that timeout has left, the error is raised at once, with its
-`retry_after_seconds`, instead of being slept through into a local timeout.
+- **`SparkRayAuthenticationError`**: `SPARKRAY_API_KEY` is missing, mistyped, revoked or expired.
+- **`SparkRayMissingCapabilityError`**: the key lacks the permission named in the message; grant it
+  in the Console. Adding funds does not help.
+- **`SparkRayNotFoundError` on a task you know exists**: it was created with a different key.
+- **`SparkRayPriceChangedError`**: quote again and review the new price.
+- **`SparkRayConcurrencyLimitError`**: wait for a running task to finish.
+- **`SparkRayWaitTimeoutError`**: the task is still running; call `wait_for_terminal(error.task_id)`.
+- **`ValueError` before any request**: an argument failed a local check (empty ID, non-positive
+  amount, plain `http` base URL outside localhost); the message names it.
 
 ## Links
 
 - [Documentation](https://sparkray.ai/docs)
-- [API reference](https://sparkray.ai/docs/api-reference)
 - [Source](https://github.com/sparkray-ai/sparkray-python)
+- [Changelog](CHANGELOG.md)
 
 ---
 

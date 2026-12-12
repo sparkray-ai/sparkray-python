@@ -42,7 +42,7 @@ path = "src/sparkray/_client.py"
 packages = ["src/sparkray"]
 
 [tool.hatch.build.targets.sdist]
-include = ["src/sparkray", "tests", "README.md", "CHANGELOG.md", "LICENSE"]
+include = ["src/sparkray", "tests", "examples", "README.md", "CHANGELOG.md", "LICENSE"]
 
 [tool.ruff]
 line-length = 100

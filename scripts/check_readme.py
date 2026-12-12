@@ -10,11 +10,11 @@ SDK.
 It checks three statically decidable things, which between them cover both shapes:
   1. every code block survives ast.parse (the syntax is intact);
   2. every method named in ``client.<method>(...)`` really exists on SparkRayClient, and every
-     ``client.assets.<method>(...)`` / ``client.assets.characters.<method>(...)`` on its namespace -
-     with every required argument passed and no misspelled keyword;
+     ``client.assets.<method>(...)`` on its namespace - with every required argument passed and no
+     misspelled keyword;
   3. calls to module-level exports pass every required argument and no misspelled keyword.
-Nothing is executed - the examples issue real network requests, which would be both slow and
-billable.
+Nothing is executed here. tests/test_docs.py runs every block for real, against a local fake of
+the API, so neither check needs the network or spends anything.
 """
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
 import sparkray  # noqa: E402
-from sparkray import SparkRayAssetCharacters, SparkRayAssets, SparkRayClient  # noqa: E402
+from sparkray import SparkRayAssets, SparkRayClient  # noqa: E402
 
 BLOCK = re.compile(r"```python\n(.*?)```", re.DOTALL)
 # These names come from the reader's own framework, not from our export surface.
@@ -38,7 +38,6 @@ FOREIGN = {"request", "os", "uuid", "json", "pathlib", "sys"}
 NAMESPACES: dict[tuple[str, ...], type] = {
     (): SparkRayClient,
     ("assets",): SparkRayAssets,
-    ("assets", "characters"): SparkRayAssetCharacters,
 }
 
 
