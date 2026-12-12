@@ -12,10 +12,11 @@ repository is public and sparkray-server is not. Giving a public repository's CI
 a private one puts that token somewhere anyone can open a pull request against. The contract is
 public anyway, so comparing public against public needs no credentials at all.
 
-``--offline`` skips the download and checks the constants against the pinned copy alone. It is for
-syncing the pin from the server's contract before that contract is published: it proves the
-package and the pin agree, and says nothing about whether the pin is current. CI runs the default
-mode.
+By default the constants are checked against the pinned copy in ``contracts/openapi.yaml``, with no
+network access: the published contract URL does not serve the file yet, and a test or CI step must
+never depend on the network. ``--live`` additionally downloads the published contract and fails
+when the pin differs from it; it is an explicit opt-in. ``--offline`` is accepted for backwards
+compatibility and means the default.
 """
 
 from __future__ import annotations
@@ -48,7 +49,7 @@ def enum_after(text: str, anchor: str, field: str, window_chars: int = 4000) -> 
 
 
 def main(argv: list[str]) -> int:
-    offline = "--offline" in argv
+    offline = "--live" not in argv
     if offline:
         live = LOCAL.read_text(encoding="utf-8")
     else:
@@ -58,7 +59,11 @@ def main(argv: list[str]) -> int:
         request = urllib.request.Request(
             LIVE_URL, headers={"User-Agent": "sparkray-contract-check"}
         )
-        live = urllib.request.urlopen(request, timeout=30).read().decode("utf-8")
+        try:
+            live = urllib.request.urlopen(request, timeout=30).read().decode("utf-8")
+        except OSError as error:
+            print(f"[contract] could not download {LIVE_URL}: {error}", file=sys.stderr)
+            return 1
 
         if not LOCAL.exists() or LOCAL.read_text(encoding="utf-8") != live:
             print(
@@ -81,16 +86,11 @@ def main(argv: list[str]) -> int:
             _client.TERMINAL_STATES | _client.ACTIVE_STATES,
             enum_after(live, "    TaskRecord:", "state:"),
         ),
+        # The machine-readable failure reasons of the job surface: a reason the package does not
+        # know still reaches the caller verbatim, but ERROR_REASONS would not list it.
         (
-            "upload content types",
-            set(_client.UPLOAD_CONTENT_TYPES),
-            enum_after(live, "    UploadURLRequest:", "contentType:"),
-        ),
-        # The asset library's failure reasons: a reason the package does not know still reaches
-        # the caller verbatim, but is_asset_error_reason would call it unknown.
-        (
-            "asset error reasons",
-            set(_client.ASSET_ERROR_REASONS),
+            "error reasons",
+            set(_client.ERROR_REASONS),
             enum_after(live, "    ErrorEnvelope:", "                reason:", 8000),
         ),
         # Sorts are refused locally, so a sort the server gains would be refused by the package

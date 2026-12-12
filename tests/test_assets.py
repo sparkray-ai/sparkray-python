@@ -1,4 +1,4 @@
-"""Asset library: client.assets and client.assets.characters.
+"""Asset library: client.assets.
 
 Every request here goes to a scripted transport; nothing reaches the network. Each behaviour has a
 counter-proof next to it, because the failure modes of a list filter or an id check are silent: a
@@ -12,6 +12,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import sys
 import re
 import tempfile
 import unittest
@@ -24,9 +25,11 @@ MODULE_PATH = ROOT / "src" / "sparkray" / "_client.py"
 SPEC = importlib.util.spec_from_file_location("sparkray_assets_under_test", MODULE_PATH)
 assert SPEC and SPEC.loader
 client_module = importlib.util.module_from_spec(SPEC)
+# Registered before execution: dataclasses look the module up by name.
+sys.modules[SPEC.name] = client_module
 SPEC.loader.exec_module(client_module)
 
-API = client_module.API_BASE_URL
+API = client_module.API_BASE_URL + "/api/v1"
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
 
@@ -66,7 +69,7 @@ class Transport:
 
 def make_client(transport, *, max_retries=0, sleeps=None):
     return client_module.SparkRayClient(
-        "sk_assets_secret",
+        "sk-sr-test_0000",
         transport=transport,
         max_retries=max_retries,
         sleep=(sleeps.append if sleeps is not None else (lambda seconds: None)),
@@ -93,31 +96,13 @@ def asset(asset_id: str = "ast_hero", **overrides: object) -> dict[str, object]:
         "width": 1536,
         "height": 1024,
         "source": "task_output",
-        "sourceId": "job_1",
+        "sourceId": "sr_1",
         "createdAt": "2026-10-11T08:20:11Z",
         "updatedAt": "2026-10-11T08:20:11Z",
-        "previewUrl": "https://preview.example/private",
+        "url": "https://preview.example/private",
         "favorite": False,
-        "model": "bytedance/seedream-5.0-pro/text-to-image",
-        "modelName": "Seedream 5.0 Pro",
-    }
-    record.update(overrides)
-    return record
-
-
-def character(character_id: str = "ety_mia", **overrides: object) -> dict[str, object]:
-    images = [asset("ast_front"), asset("ast_side")]
-    record: dict[str, object] = {
-        "id": character_id,
-        "kind": "character",
-        "name": "Mia",
-        "note": "",
-        "coverAssetId": "ast_front",
-        "cover": images[0],
-        "assets": images,
-        "count": len(images),
-        "createdAt": "2026-10-12T08:00:00Z",
-        "updatedAt": "2026-10-12T08:00:00Z",
+        "tags": [],
+        "model": "publisher/model/text-to-image",
     }
     record.update(overrides)
     return record
@@ -138,14 +123,14 @@ class CreateAssetTests(unittest.TestCase):
         transport = Transport([ok(asset()), ok(asset())])
         assets = make_client(transport).assets
 
-        saved = assets.create(source="task_output", task_id="job_1", index=0)
-        assets.create(source="task_output", task_id="job_1", index=0)
+        saved = assets.create(source="task_output", task_id="sr_1")
+        assets.create(source="task_output", task_id="sr_1")
 
         self.assertEqual(saved["uri"], "sparkray://a/ast_hero")
         first, second = transport.calls
         self.assertEqual(first["method"], "POST")
         self.assertEqual(first["url"], f"{API}/assets")
-        self.assertEqual(first["body"], {"source": "task_output", "taskId": "job_1", "index": 0})
+        self.assertEqual(first["body"], {"source": "task_output", "taskId": "sr_1"})
         self.assertRegex(first["headers"]["Idempotency-Key"], UUID)
         self.assertRegex(second["headers"]["Idempotency-Key"], UUID)
         # Counter-proof: a generated key is per call, never a constant that would replay the first
@@ -155,19 +140,17 @@ class CreateAssetTests(unittest.TestCase):
         )
 
     def test_each_source_sends_only_its_own_fields(self):
-        transport = Transport([ok(asset()), ok(asset()), ok(asset())])
+        transport = Transport([ok(asset()), ok(asset())])
         assets = make_client(transport).assets
 
-        assets.create(source="task_output", task_id=" job_1 ", key="out/0.png", name="Hero")
-        assets.create(source="upload", file_id="sparkray://f/fil_1")
-        assets.create(source="url", url="https://cdn.example/still.png", name="Still")
+        assets.create(source="task_output", task_id=" sr_1 ", key="out/0.png", name="Hero")
+        assets.create(source="upload", file_id="fil_1")
 
         self.assertEqual(
             [call["body"] for call in transport.calls],
             [
-                {"source": "task_output", "taskId": "job_1", "key": "out/0.png", "name": "Hero"},
-                {"source": "upload", "fileId": "sparkray://f/fil_1"},
-                {"source": "url", "url": "https://cdn.example/still.png", "name": "Still"},
+                {"source": "task_output", "taskId": "sr_1", "key": "out/0.png", "name": "Hero"},
+                {"source": "upload", "fileId": "fil_1"},
             ],
         )
 
@@ -201,19 +184,18 @@ class CreateAssetTests(unittest.TestCase):
         assets = make_client(transport).assets
         cases = [
             ({"source": "file"}, "source must be one of"),
+            # Importing by URL is not part of the asset routes.
+            ({"source": "url"}, "source must be one of"),
             ({"source": "task_output"}, "task_id is required"),
             ({"source": "task_output", "task_id": "  "}, "task_id is required"),
             ({"source": "upload"}, "file_id is required"),
-            ({"source": "url"}, "url is required"),
-            ({"source": "url", "url": "  "}, "url must not be blank"),
-            ({"source": "upload", "file_id": "fil_1", "url": "https://x.example/a.png"},
-             "url does not apply"),
-            ({"source": "url", "url": "https://x.example/a.png", "task_id": "job_1"},
+            ({"source": "upload", "file_id": "fil_1", "task_id": "sr_1"},
              "task_id does not apply"),
-            ({"source": "task_output", "task_id": "job_1", "index": -1}, "non-negative"),
-            ({"source": "task_output", "task_id": "job_1", "index": True}, "non-negative"),
-            ({"source": "task_output", "task_id": "job_1", "key": " "}, "key must not be blank"),
+            ({"source": "task_output", "task_id": "sr_1", "file_id": "fil_1"},
+             "file_id does not apply"),
+            ({"source": "task_output", "task_id": "sr_1", "key": " "}, "key must not be blank"),
             ({"source": "upload", "file_id": 42}, "file_id must be a string"),
+            ({"source": "upload", "file_id": "fil_1", "name": 7}, "name must be a string"),
         ]
         for arguments, message in cases:
             with self.subTest(arguments=arguments), self.assertRaisesRegex(ValueError, message):
@@ -222,26 +204,33 @@ class CreateAssetTests(unittest.TestCase):
 
 
 class ListAssetsTests(unittest.TestCase):
-    def test_list_encodes_every_filter_and_joins_sources_with_commas(self):
-        transport = Transport([ok({"items": [asset()], "nextCursor": "c2"}), ok({"items": []})])
+    def test_list_encodes_every_filter_and_repeats_model_and_tag(self):
+        transport = Transport([
+            ok({"items": [asset()], "usage": {"count": 1, "bytes": 1843201},
+                "limits": {"maxCount": 1, "maxBytes": 1, "maxFileBytes": 1,
+                           "nameMaxChars": 120}, "nextCursor": None}),
+            ok({"items": []}),
+        ])
         assets = make_client(transport).assets
 
-        page = assets.list(
-            kind="image", source=["task_output", "url"], q="hero portrait", cursor="c1", limit=20
+        listing = assets.list(
+            kind="image", source="task_output", q="hero portrait",
+            model=["m/a/b", "m/c/d"], tag=["hero", "draft"],
         )
         assets.list()
 
-        self.assertEqual(page["nextCursor"], "c2")
+        self.assertEqual(listing["items"][0]["uri"], "sparkray://a/ast_hero")
         first = transport.calls[0]
         self.assertEqual(path(first), "/api/v1/assets")
         self.assertEqual(
             query(first),
             {
                 "kind": ["image"],
-                "source": ["task_output,url"],
+                "source": ["task_output"],
                 "q": ["hero portrait"],
-                "cursor": ["c1"],
-                "limit": ["20"],
+                # Repeated parameters: every tag must match, so they are not comma-joined.
+                "model": ["m/a/b", "m/c/d"],
+                "tag": ["hero", "draft"],
             },
         )
         # No filters means no query string at all.
@@ -265,28 +254,13 @@ class ListAssetsTests(unittest.TestCase):
             assets.list(favorite="false")
         self.assertEqual(len(transport.calls), 3)
 
-    def test_folder_character_and_sort_filters_are_sent(self):
-        transport = Transport([ok({"items": [asset(favorite=True)]}), ok({"items": []})])
-        assets = make_client(transport).assets
-
-        assets.list(
-            favorite=True, collection_id=" col_moodboard ", entity_id="ety_mia", sort="name",
-            q="hero",
-        )
-        assets.list(sort="size", source=[])
-
+    def test_sort_and_a_single_tag_are_sent(self):
+        transport = Transport([ok({"items": [asset(favorite=True)]})])
+        make_client(transport).assets.list(favorite=True, tag="hero", sort="name", q="hero")
         self.assertEqual(
             query(transport.calls[0]),
-            {
-                "q": ["hero"],
-                "favorite": ["true"],
-                "collectionId": ["col_moodboard"],
-                "entityId": ["ety_mia"],
-                "sort": ["name"],
-            },
+            {"q": ["hero"], "favorite": ["true"], "tag": ["hero"], "sort": ["name"]},
         )
-        second = query(transport.calls[1])
-        self.assertEqual(second, {"sort": ["size"]}, "an empty source list filters nothing")
 
     def test_an_invalid_sort_sends_nothing(self):
         transport = Transport([])
@@ -304,112 +278,59 @@ class ListAssetsTests(unittest.TestCase):
         transport = Transport([])
         assets = make_client(transport).assets
         cases = [
-            ({"collection_id": "  "}, "collection_id is required"),
-            ({"entity_id": ""}, "entity_id is required"),
             ({"q": ""}, "q must not be an empty string"),
             ({"kind": ""}, "kind must not be an empty string"),
-            ({"source": ""}, "source must not be an empty string"),
-            ({"source": ["upload", ""]}, "source must not be an empty string"),
-            ({"cursor": ""}, "cursor must not be an empty string"),
-            ({"limit": 0}, "limit must be a positive integer"),
-            ({"limit": True}, "limit must be a positive integer"),
+            ({"source": ""}, "source must be one of"),
+            ({"source": "url"}, "source must be one of"),
+            ({"tag": ""}, "tag must not be an empty string"),
+            ({"tag": ["hero", ""]}, "tag must not be an empty string"),
+            ({"tag": []}, "tag must not be empty"),
+            ({"model": ""}, "model must not be an empty string"),
         ]
         for arguments, message in cases:
             with self.subTest(arguments=arguments), self.assertRaisesRegex(ValueError, message):
                 assets.list(**arguments)
         self.assertEqual(transport.calls, [])
 
-    def test_an_unknown_folder_404_is_raised_as_is_and_not_retried(self):
-        transport = Transport([failure(404, code=404, msg="collection not found")])
-        with self.assertRaises(client_module.SparkRayApiError) as raised:
-            make_client(transport, max_retries=2).assets.list(collection_id="col_elsewhere")
-        self.assertEqual(raised.exception.status, 404)
-        self.assertEqual(raised.exception.code, 404)
-        self.assertEqual(str(raised.exception), "collection not found")
-        self.assertEqual(len(transport.calls), 1, "a 404 is not retried")
-
-    def test_a_cursor_from_another_sort_fails_with_its_400_and_is_not_retried(self):
-        transport = Transport([failure(400, code=400, msg="cursor is invalid")])
+    def test_a_400_is_raised_as_is_and_not_retried(self):
+        transport = Transport([failure(400, code=400, msg="unknown filter")])
         sleeps: list[float] = []
         with self.assertRaises(client_module.SparkRayApiError) as raised:
-            make_client(transport, max_retries=3, sleeps=sleeps).assets.list(
-                sort="oldest", cursor="name-c2"
-            )
+            make_client(transport, max_retries=3, sleeps=sleeps).assets.list(sort="oldest")
         self.assertEqual(raised.exception.status, 400)
         self.assertEqual(raised.exception.code, 400)
         self.assertEqual(raised.exception.request_id, "req_fail")
-        self.assertEqual(str(raised.exception), "cursor is invalid")
+        self.assertEqual(str(raised.exception), "unknown filter")
         # The identical request gets the identical answer, so resending only burns the rate limit.
         self.assertEqual(len(transport.calls), 1)
         self.assertEqual(sleeps, [])
-        self.assertEqual(query(transport.calls[0]), {"sort": ["oldest"], "cursor": ["name-c2"]})
 
 
 class IterateAssetsTests(unittest.TestCase):
-    def test_iter_all_follows_next_cursor_and_repeats_filters_and_sort_on_every_page(self):
+    def test_iter_all_reads_the_whole_library_in_one_request(self):
         transport = Transport([
-            ok({"items": [asset("ast_1"), asset("ast_2")], "nextCursor": "c2"}),
-            ok({"items": [asset("ast_3")], "nextCursor": "c3"}),
-            ok({"items": [asset("ast_4")]}),
+            ok({"items": [asset("ast_1"), asset("ast_2")], "nextCursor": None}),
         ])
         ids = [
             item["id"]
             for item in make_client(transport).assets.iter_all(
-                kind="video", sort="name", favorite=False, limit=2
+                kind="video", sort="name", favorite=False
             )
         ]
-
-        self.assertEqual(ids, ["ast_1", "ast_2", "ast_3", "ast_4"])
+        self.assertEqual(ids, ["ast_1", "ast_2"])
+        # The library is not paginated: one request, with the filters.
+        self.assertEqual(len(transport.calls), 1)
         self.assertEqual(
-            [query(call).get("cursor") for call in transport.calls], [None, ["c2"], ["c3"]]
+            query(transport.calls[0]),
+            {"kind": ["video"], "favorite": ["false"], "sort": ["name"]},
         )
-        for call in transport.calls:
-            with self.subTest(url=call["url"]):
-                sent = query(call)
-                # A cursor only works with the filters and sort it was issued for.
-                self.assertEqual(sent["sort"], ["name"])
-                self.assertEqual(sent["kind"], ["video"])
-                self.assertEqual(sent["favorite"], ["false"])
-                self.assertEqual(sent["limit"], ["2"])
 
-    def test_iter_all_starts_from_a_given_cursor(self):
-        transport = Transport([ok({"items": [asset("ast_9")]})])
-        ids = [item["id"] for item in make_client(transport).assets.iter_all(cursor="c5")]
-        self.assertEqual(ids, ["ast_9"])
-        self.assertEqual(query(transport.calls[0]), {"cursor": ["c5"]})
-
-    def test_iter_all_is_lazy_and_stops_when_the_caller_stops(self):
-        transport = Transport([
-            ok({"items": [asset("ast_1"), asset("ast_2")], "nextCursor": "c2"}),
-        ])
+    def test_iter_all_is_lazy(self):
+        transport = Transport([ok({"items": [asset("ast_1"), asset("ast_2")]})])
         iterator = make_client(transport).assets.iter_all()
         self.assertEqual(transport.calls, [], "nothing is fetched until iteration starts")
-        for item in iterator:
-            self.assertEqual(item["id"], "ast_1")
-            break
-        self.assertEqual(len(transport.calls), 1, "breaking out must not fetch the next page")
-
-    def test_iter_all_refuses_a_cursor_that_repeats(self):
-        transport = Transport([
-            ok({"items": [asset("ast_1")], "nextCursor": "same"}),
-            ok({"items": [asset("ast_2")], "nextCursor": "same"}),
-        ])
-        seen = []
-        with self.assertRaisesRegex(client_module.SparkRayApiError, "already returned"):
-            for item in make_client(transport).assets.iter_all():
-                seen.append(item["id"])
-        self.assertEqual(seen, ["ast_1", "ast_2"])
-        self.assertEqual(len(transport.calls), 2)
-
-    def test_a_rejected_cursor_mid_walk_is_raised_and_not_retried(self):
-        transport = Transport([
-            ok({"items": [asset("ast_1")], "nextCursor": "c2"}),
-            failure(400, code=400, msg="cursor is invalid"),
-        ])
-        with self.assertRaises(client_module.SparkRayApiError) as raised:
-            list(make_client(transport, max_retries=3).assets.iter_all(sort="size"))
-        self.assertEqual(raised.exception.status, 400)
-        self.assertEqual(len(transport.calls), 2)
+        self.assertEqual(next(iterator)["id"], "ast_1")
+        self.assertEqual(len(transport.calls), 1)
 
 
 class AssetItemTests(unittest.TestCase):
@@ -445,25 +366,36 @@ class AssetItemTests(unittest.TestCase):
         transport = Transport([
             ok(asset(favorite=True)),
             ok(asset(favorite=False, name="Hero v3")),
+            ok(asset(tags=["hero"])),
+            ok(asset(tags=[])),
         ])
         assets = make_client(transport).assets
 
         starred = assets.update("sparkray://a/ast_hero", favorite=True)
         assets.update("ast_hero", name="Hero v3", favorite=False)
+        assets.update("ast_hero", tags=["hero"])
+        assets.update("ast_hero", tags=[])
 
         self.assertTrue(starred["favorite"])
         # A favorite toggle must leave the name alone, so no name key is sent at all.
         self.assertEqual(transport.calls[0]["body"], {"favorite": True})
         # Counter-proof: False is a value to send, not an absent field.
         self.assertEqual(transport.calls[1]["body"], {"name": "Hero v3", "favorite": False})
+        self.assertEqual(transport.calls[2]["body"], {"tags": ["hero"]})
+        # An empty list clears the tags; it is sent, not dropped.
+        self.assertEqual(transport.calls[3]["body"], {"tags": []})
 
     def test_an_update_with_nothing_to_change_sends_nothing(self):
         transport = Transport([])
         assets = make_client(transport).assets
-        with self.assertRaisesRegex(ValueError, "needs a name, a favorite flag, or both"):
+        with self.assertRaisesRegex(ValueError, "needs a name, a favorite flag, tags"):
             assets.update("ast_hero")
         with self.assertRaisesRegex(ValueError, "favorite must be True or False"):
             assets.update("ast_hero", favorite=1)
+        with self.assertRaisesRegex(ValueError, "tags must be a list of strings"):
+            assets.update("ast_hero", tags="hero")
+        with self.assertRaisesRegex(ValueError, "tags must be a list of strings"):
+            assets.update("ast_hero", tags=["hero", 1])
         self.assertEqual(transport.calls, [])
 
     def test_ids_are_path_encoded_and_empty_references_send_nothing(self):
@@ -491,140 +423,13 @@ class AssetItemTests(unittest.TestCase):
         self.assertIsNone(raised.exception.reason)
         self.assertEqual(len(transport.calls), 1)
 
-    def test_usage_reads_the_plan_and_scope(self):
-        plan = {
-            "id": "plus", "name": "Plus", "minTopupUsd": "10", "maxBytes": 524288000,
-            "maxCount": 200, "maxFileBytes": 104857600,
-        }
-        transport = Transport([
-            ok({
-                "tier": plan,
-                "usage": {"count": 3, "bytes": 4096},
-                "full": False,
-                "nextTier": None,
-                "tiers": [plan],
-                "dailyCreateLimit": 200,
-                "createdToday": 1,
-                "lifetimeTopupUsd": "25",
-                "scope": {
-                    "workspaceId": "ws_me", "personal": True, "role": "owner",
-                    "canWrite": True, "canTopUp": True,
-                },
-            }),
-            ok({
-                "tier": plan,
-                "usage": {"count": 3, "bytes": 4096},
-                "full": False,
-                "nextTier": {**plan, "id": "pro", "name": "Pro", "minTopupUsd": "100"},
-                "tiers": [plan],
-                "dailyCreateLimit": 200,
-                "createdToday": 0,
-                "scope": {
-                    "workspaceId": "ws_team", "personal": False, "role": "developer",
-                    "canWrite": True, "canTopUp": False,
-                },
-            }),
-        ])
-        assets = make_client(transport).assets
-
-        personal = assets.usage()
-        team = assets.usage()
-
-        self.assertEqual(transport.calls[0]["method"], "GET")
-        self.assertEqual(transport.calls[0]["url"], f"{API}/assets/usage")
-        self.assertEqual(personal["tier"]["name"], "Plus")
-        self.assertEqual(personal["lifetimeTopupUsd"], "25")
-        self.assertTrue(personal["scope"]["personal"])
-        # A team key without top-up rights gets neither amount; the record is passed through as
-        # received, so the absence shows up as a missing key rather than an invented value.
-        self.assertFalse(team["scope"]["canTopUp"])
-        self.assertNotIn("lifetimeTopupUsd", team)
-        self.assertNotIn("topupToNextTierUsd", team)
-
-
-class CharacterTests(unittest.TestCase):
-    def test_list_reads_one_page_and_get_one_character_with_its_images(self):
-        transport = Transport([
-            ok({"items": [character()], "nextCursor": "ec2"}),
-            ok(character()),
-            ok({"items": []}),
-        ])
-        characters = make_client(transport).assets.characters
-
-        page = characters.list(asset_id="sparkray://a/ast_front", limit=10, cursor="ec1")
-        one = characters.get(" ety_mia ")
-        characters.list()
-
-        self.assertEqual(page["nextCursor"], "ec2")
-        self.assertEqual(
-            [image["uri"] for image in one["assets"]],
-            ["sparkray://a/ast_front", "sparkray://a/ast_side"],
-        )
-        listed = transport.calls[0]
-        self.assertEqual(path(listed), "/api/v1/assets/entities")
-        # A sparkray://a/ reference is unwrapped to the bare id.
-        self.assertEqual(
-            query(listed), {"assetId": ["ast_front"], "cursor": ["ec1"], "limit": ["10"]}
-        )
-        self.assertEqual(transport.calls[1]["method"], "GET")
-        self.assertEqual(transport.calls[1]["url"], f"{API}/assets/entities/ety_mia")
-        self.assertEqual(transport.calls[2]["url"], f"{API}/assets/entities")
-
-    def test_characters_are_read_only(self):
-        characters = make_client(Transport([])).assets.characters
-        for verb in ("create", "update", "delete"):
-            self.assertFalse(hasattr(characters, verb), f"characters.{verb} must not exist")
-
-    def test_iter_all_follows_next_cursor_and_refuses_a_cursor_that_repeats(self):
-        transport = Transport([
-            ok({"items": [character("ety_1")], "nextCursor": "ec2"}),
-            ok({"items": [character("ety_2")]}),
-        ])
-        ids = [
-            item["id"] for item in make_client(transport).assets.characters.iter_all(limit=1)
-        ]
-        self.assertEqual(ids, ["ety_1", "ety_2"])
-        self.assertEqual([query(call).get("cursor") for call in transport.calls], [None, ["ec2"]])
-        self.assertTrue(all(query(call)["limit"] == ["1"] for call in transport.calls))
-
-        looping = Transport([
-            ok({"items": [character("ety_1")], "nextCursor": "same"}),
-            ok({"items": [character("ety_2")], "nextCursor": "same"}),
-        ])
-        with self.assertRaisesRegex(
-            client_module.SparkRayApiError, "character listing returned a cursor"
-        ):
-            list(make_client(looping).assets.characters.iter_all())
-
-    def test_an_unknown_character_404_is_raised_and_a_blank_id_sends_nothing(self):
-        transport = Transport([failure(404, code=404, msg="character not found")])
-        characters = make_client(transport, max_retries=2).assets.characters
-
-        with self.assertRaises(client_module.SparkRayApiError) as raised:
-            characters.get("ety_gone")
-        self.assertEqual(raised.exception.status, 404)
-        self.assertEqual(raised.exception.code, 404)
-        self.assertEqual(len(transport.calls), 1, "a 404 is not retried")
-        self.assertEqual(transport.calls[0]["url"], f"{API}/assets/entities/ety_gone")
-
-        for bad in ("", "   ", None):
-            with self.subTest(character_id=bad), self.assertRaises(ValueError):
-                characters.get(bad)
-        with self.assertRaisesRegex(ValueError, "asset_id is required"):
-            characters.list(asset_id="sparkray://a/")
-        with self.assertRaisesRegex(ValueError, "limit must be a positive integer"):
-            characters.iter_all(limit=0)
-        self.assertEqual(len(transport.calls), 1)
-
-
 class ReasonTests(unittest.TestCase):
     def test_the_exported_constants_match_the_pinned_contract(self):
         # The same comparison scripts/check_contract.py makes against the published contract, run
         # here against the pinned copy so it needs no network.
-        self.assertEqual(
-            set(client_module.ASSET_ERROR_REASONS),
-            contract_enum("    ErrorEnvelope:", "                reason:"),
-        )
+        reasons = contract_enum("    ErrorEnvelope:", "                reason:")
+        self.assertEqual(set(client_module.ERROR_REASONS), reasons)
+        self.assertLessEqual(set(client_module.ASSET_ERROR_REASONS), reasons)
         self.assertEqual(
             set(client_module.ASSET_SORTS),
             contract_enum("operationId: listAssets", "name: sort"),
@@ -633,13 +438,13 @@ class ReasonTests(unittest.TestCase):
             set(client_module.ASSET_SOURCES),
             contract_enum("    AssetCreateRequest:", "source:"),
         )
-        self.assertIn("asset_entity_name_taken", client_module.ASSET_ERROR_REASONS)
-        self.assertEqual(len(client_module.ASSET_ERROR_REASONS), 8)
+        self.assertEqual(client_module.ASSET_ERROR_REASONS,
+                         frozenset({"ASSET_UNAVAILABLE", "LIBRARY_FULL"}))
 
     def test_data_reason_becomes_the_error_reason_unknown_values_included(self):
         transport = Transport([
-            failure(400, code=400, data={"reason": "asset_library_full"}),
-            failure(400, code=400, data={"reason": "asset_reason_from_the_future"}),
+            failure(409, code=409, data={"reason": "LIBRARY_FULL"}),
+            failure(400, code=400, data={"reason": "REASON_FROM_THE_FUTURE"}),
             failure(400, code=400),
             failure(400, code=400, data={"reason": 42}),
             failure(400, code=400, data={"reason": ""}),
@@ -649,42 +454,31 @@ class ReasonTests(unittest.TestCase):
         for _ in range(5):
             with self.assertRaises(client_module.SparkRayApiError) as raised:
                 assets.create(source="upload", file_id="fil_1")
-            self.assertEqual(raised.exception.status, 400)
-            self.assertEqual(raised.exception.code, 400)
+            self.assertIn(raised.exception.status, (400, 409))
             self.assertEqual(raised.exception.request_id, "req_fail")
             reasons.append(raised.exception.reason)
 
         self.assertEqual(
-            reasons, ["asset_library_full", "asset_reason_from_the_future", None, None, None]
+            reasons, ["LIBRARY_FULL", "REASON_FROM_THE_FUTURE", None, None, None]
         )
-        self.assertTrue(client_module.is_asset_error_reason("asset_library_full"))
-        self.assertFalse(client_module.is_asset_error_reason("asset_reason_from_the_future"))
+        self.assertTrue(client_module.is_asset_error_reason("LIBRARY_FULL"))
+        self.assertTrue(client_module.is_asset_error_reason("ASSET_UNAVAILABLE"))
+        self.assertFalse(client_module.is_asset_error_reason("REASON_FROM_THE_FUTURE"))
         self.assertFalse(client_module.is_asset_error_reason(None))
 
-    def test_a_forbidden_library_is_raised_as_is_and_never_retried(self):
-        transport = Transport([
-            failure(403, code=403, data={"reason": "asset_workspace_forbidden"}),
-        ])
-        with self.assertRaises(client_module.SparkRayApiError) as raised:
+    def test_a_forbidden_library_names_the_missing_permission_and_is_never_retried(self):
+        transport = Transport([failure(403, code=403)])
+        with self.assertRaises(client_module.SparkRayMissingCapabilityError) as raised:
             make_client(transport, max_retries=2).assets.list()
         self.assertEqual(raised.exception.status, 403)
-        self.assertEqual(raised.exception.reason, "asset_workspace_forbidden")
-        self.assertEqual(str(raised.exception), "refused by the asset library")
+        self.assertEqual(raised.exception.capability, "read_assets")
+        self.assertIn("read_assets permission", str(raised.exception))
+        self.assertNotIn("balance", raised.exception.recovery)
         self.assertEqual(len(transport.calls), 1, "a 403 is a decision, not a transient failure")
-
-    def test_a_taken_character_name_surfaces_its_reason(self):
-        transport = Transport([
-            failure(409, code=409, data={"reason": "asset_entity_name_taken"}),
-        ])
-        with self.assertRaises(client_module.SparkRayApiError) as raised:
-            make_client(transport, max_retries=2).assets.characters.list()
-        self.assertEqual(raised.exception.status, 409)
-        self.assertEqual(raised.exception.reason, "asset_entity_name_taken")
-        self.assertEqual(len(transport.calls), 1)
 
     def test_the_daily_limit_is_handed_back_with_its_reason_instead_of_waited_out(self):
         transport = Transport([
-            failure(429, {"Retry-After": "3600"}, code=429, data={"reason": "asset_daily_limit"}),
+            failure(429, {"Retry-After": "3600"}, code=429),
             ok(asset()),
         ])
         sleeps: list[float] = []
@@ -692,7 +486,7 @@ class ReasonTests(unittest.TestCase):
             make_client(transport, max_retries=3, sleeps=sleeps).assets.create(
                 source="upload", file_id="fil_1"
             )
-        self.assertEqual(raised.exception.reason, "asset_daily_limit")
+        self.assertIsInstance(raised.exception, client_module.SparkRayRateLimitError)
         self.assertEqual(raised.exception.retry_after_seconds, 3600.0)
         self.assertEqual(raised.exception.request_id, "req_fail")
         # Waiting until midnight UTC does not fit in a 30-second request budget. Sleeping out the
@@ -716,7 +510,7 @@ class ReasonTests(unittest.TestCase):
 
 UPLOAD_TICKET = {
     "fileId": "fil_9",
-    "key": "sparkray://f/fil_9",
+    "key": "tmp/fil_9",
     "uploadUrl": "https://storage.example/upload/fil_9?X-Amz-Signature=deadbeef",
     "method": "PUT",
     "headers": {"Content-Type": "image/png", "Content-Length": "4"},
@@ -800,27 +594,13 @@ class UploadAndSaveTests(unittest.TestCase):
         self.assertEqual(sent, ("\u0436\u03bb" * 39) + emoji * 2)
         self.assertEqual(len(sent), 80)
 
-    def test_lora_weights_upload_as_octet_stream_up_to_two_gib(self):
+    def test_lora_weights_upload_as_octet_stream(self):
         lora = "application/octet-stream"
         self.assertEqual(client_module.content_type_for_path("/tmp/style.safetensors"), lora)
         self.assertEqual(client_module.content_type_for_path("STYLE.SAFETENSORS"), lora)
-        self.assertIn(lora, client_module.UPLOAD_CONTENT_TYPES)
-        limit = 2 * 1024 * 1024 * 1024
-        self.assertEqual(client_module.max_upload_bytes(lora), limit)
-        # The other ceilings are untouched.
-        self.assertEqual(client_module.max_upload_bytes("video/mp4"), 90 * 1024 * 1024)
-        self.assertEqual(client_module.max_upload_bytes("image/png"), 10 * 1024 * 1024)
-
-        transport = Transport([ok({**UPLOAD_TICKET, "maxBytes": limit})])
-        client = make_client(transport)
-        client.create_upload_url(content_type=lora, byte_count=limit)
-        self.assertEqual(transport.calls[0]["body"], {"contentType": lora, "bytes": limit})
-        with self.assertRaises(ValueError):
-            client.create_upload_url(content_type=lora, byte_count=limit + 1)
-        self.assertEqual(len(transport.calls), 1)
-
-        # The pinned contract lists the type, so the local allow-list is not ahead of the server.
-        self.assertIn(lora, contract_enum("    UploadURLRequest:", "contentType:"))
+        transport = Transport([ok({**UPLOAD_TICKET, "maxBytes": 104857600})])
+        make_client(transport).create_upload_url(content_type=lora, byte_count=104857600)
+        self.assertEqual(transport.calls[0]["body"], {"contentType": lora, "bytes": 104857600})
 
 
 class NamespaceTests(unittest.TestCase):
@@ -828,12 +608,11 @@ class NamespaceTests(unittest.TestCase):
         first = make_client(Transport([ok({"items": []})]))
         second = make_client(Transport([]))
         self.assertIsInstance(first.assets, client_module.SparkRayAssets)
-        self.assertIsInstance(first.assets.characters, client_module.SparkRayAssetCharacters)
         self.assertIsNot(first.assets, second.assets)
         first.assets.list()
         # The namespace sends through its own client's transport and credentials.
         self.assertEqual(
-            first.transport.calls[0]["headers"]["Authorization"], "Bearer sk_assets_secret"
+            first.transport.calls[0]["headers"]["Authorization"], "Bearer sk-sr-test_0000"
         )
         self.assertEqual(second.transport.calls, [])
 

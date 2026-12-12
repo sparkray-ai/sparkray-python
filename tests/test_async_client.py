@@ -16,18 +16,19 @@ class AsyncSparkRayClientTest(unittest.TestCase):
             payload = {
                 "code": 200,
                 "msg": "ok",
-                "data": {"availableUsd": "12.50", "currency": "USD"},
+                "data": {"balance": "12.50", "available": "12.50", "held": "0",
+                         "currency": "USD"},
                 "request_id": "req_async_1",
             }
             return 200, {"Content-Type": "application/json"}, json.dumps(payload).encode("utf-8")
 
         async def run() -> dict[str, object]:
-            async with AsyncSparkRayClient("sk-sr-test", transport=transport) as client:
-                self.assertEqual(client.base_url, "https://api.sparkray.ai/api/v1")
+            async with AsyncSparkRayClient("sk-sr-test_0000", transport=transport) as client:
+                self.assertEqual(client.base_url, "https://api.sparkray.ai")
                 return await client.get_balance()
 
         result = asyncio.run(run())
-        self.assertEqual(result["availableUsd"], "12.50")
+        self.assertEqual(result["available"], "12.50")
         self.assertEqual(seen, [("GET", "https://api.sparkray.ai/api/v1/chat/credit")])
 
 
