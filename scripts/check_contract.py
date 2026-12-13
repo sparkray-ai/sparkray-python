@@ -8,9 +8,9 @@ illegal value, or some new error code is flattened into "unknown error". This ki
 no signal.
 
 Why it compares against the published contract rather than the sparkray-server repository: this
-repository is public and sparkray-server is not. Giving a public repository's CI a token that can read
-a private one puts that token somewhere anyone can open a pull request against. The contract is
-public anyway, so comparing public against public needs no credentials at all.
+repository is public and sparkray-server is not. Giving a public repository's CI a token that can
+read a private one puts that token somewhere anyone can open a pull request against. The contract
+is public anyway, so comparing public against public needs no credentials at all.
 
 By default the constants are checked against the pinned copy in ``contracts/openapi.yaml``, with no
 network access: the published contract URL does not serve the file yet, and a test or CI step must
