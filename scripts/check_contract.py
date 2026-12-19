@@ -107,6 +107,13 @@ def main(argv: list[str]) -> int:
         ),
     ]
 
+    for method, path in [
+        ("get", "assets/usage"), ("get", "assets/entities"),
+        ("get", "assets/entities/{id}"), ("post", "prompts/enhance"),
+    ]:
+        if f"  /api/v1/{path}:\n    {method}:" not in live:
+            raise SystemExit(f"[contract] missing {method} /api/v1/{path}")
+
     failed = False
     for name, ours, theirs in checks:
         if ours != theirs:

@@ -118,6 +118,50 @@ def contract_enum(anchor: str, field: str) -> set[str]:
     return {value.strip().strip("'\"") for value in match.group(1).split(",")}
 
 
+class LibraryV2Tests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.api = Transport([
+            ok({"bytes": 12}), ok({"items": [], "nextCursor": "next"}),
+            ok({"assets": [{"id": "a"}]}), ok({"prompt": "Sunrise", "costUsd": "0.001"}),
+        ])
+
+    def check_calls(self):
+        usage, listing, entity, enhance = self.api.calls
+        self.assertEqual(path(usage), "/api/v1/assets/usage")
+        self.assertEqual(path(listing), "/api/v1/assets/entities")
+        self.assertEqual(query(listing), {"cursor": ["a+b"], "kind": ["character"], "limit": ["2"]})
+        self.assertEqual(path(entity), "/api/v1/assets/entities/a%2Fb")
+        self.assertEqual(path(enhance), "/api/v1/prompts/enhance")
+        self.assertEqual(enhance["method"], "POST")
+        self.assertEqual(enhance["headers"]["Idempotency-Key"], "key1")
+        self.assertEqual(enhance["body"], {
+            "prompt": "Sun", "task": "text-to-video", "approach": "expand", "look": "anime",
+        })
+
+    def test_sync(self):
+        sdk = make_client(self.api)
+        self.assertEqual(sdk.get_assets_usage()["bytes"], 12)
+        sdk.list_asset_entities(kind="character", cursor="a+b", limit=2)
+        self.assertEqual(sdk.get_asset_entity("a/b")["assets"][0]["id"], "a")
+        result = sdk.enhance_prompt("Sun", task_type="text-to-video", approach="expand",
+                                    look="anime", idempotency_key="key1")
+        self.assertEqual(result["costUsd"], "0.001")
+        self.check_calls()
+        with self.assertRaises(ValueError):
+            sdk.get_asset_entity(" ")
+
+    async def test_async(self):
+        sdk = client_module.AsyncSparkRayClient(api_key="test", transport=self.api)
+        await sdk.get_assets_usage()
+        page = await sdk.list_asset_entities(kind="character", cursor="a+b", limit=2)
+        self.assertEqual(page["nextCursor"], "next")
+        await sdk.get_asset_entity("a/b")
+        result = await sdk.enhance_prompt("Sun", task_type="text-to-video", approach="expand",
+                                          look="anime", idempotency_key="key1")
+        self.assertEqual(result["prompt"], "Sunrise")
+        self.check_calls()
+
+
 class CreateAssetTests(unittest.TestCase):
     def test_create_posts_the_source_and_generates_an_idempotency_key(self):
         transport = Transport([ok(asset()), ok(asset())])

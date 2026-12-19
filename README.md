@@ -237,6 +237,13 @@ record. `examples/webhook_receiver.py` is a complete standard-library receiver.
 
 ## More of the API
 
+Both clients support `get_assets_usage()`, `list_asset_entities(kind="character", cursor=cursor)`
+and `get_asset_entity(entity_id)`. Follow `nextCursor` until absent and use each reference's
+`uri` in the order returned in `assets`. For a paid rewrite use
+`enhance_prompt(prompt, task_type="text-to-image", approach="expand", look="anime")`.
+Before rewriting, check `GET /console/v1/catalog/prompt-enhance` and approve the current
+`maxCostUsd` reservation. Generation is a separate paid request.
+
 ```python
 # Text, streamed as chat-completion chunks.
 with client.stream(model="publisher/model/chat", input_data={

@@ -3,6 +3,7 @@
 ## 0.2.0 — Unreleased
 
 ### Added
+- Sync and async `get_assets_usage`, `list_asset_entities`, `get_asset_entity` and paid `enhance_prompt`.
 - Unified task endpoints by default: `create_task`, `get_task`, `list_tasks` and `purge_task` use
   `/v1/tasks`; `iter_tasks` follows `next_cursor` (generator, and async generator on the async client).
 - `run(model=, input_data=, max_cost_usd=)`: quote, check, create with `expectedCost`, wait. Fails
@@ -40,7 +41,7 @@
   download. `contracts/openapi.yaml` is the v2 contract.
 
 ### Removed
-- `assets.characters` (`SparkRayAssetCharacters`) and `assets.usage()`: those routes do not exist.
+- `assets.characters` (`SparkRayAssetCharacters`) and `assets.usage()`. Use the new client methods above.
 - `assets.create(source="url")`, `index=`, and the `collection_id`, `entity_id`, `cursor` and `limit`
   asset filters (the asset list is not paginated).
 - `create_task(quote_id=, wait_seconds=, retention_seconds=)` and every quote-ID field.

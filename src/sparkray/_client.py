@@ -42,7 +42,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from types import TracebackType
-from typing import Any
+from typing import Any, NotRequired, TypedDict
 
 # The API origin. Unified endpoints live under /v1, the job surface under /api/v1; the client
 # picks the right prefix for every call.
@@ -1410,6 +1410,54 @@ class SparkRayStream:
         self.close()
 
 
+class AssetsUsage(TypedDict):
+    count: int
+    bytes: int
+    full: bool
+    maxBytes: int
+    limitBytes: int
+    maxCount: int
+    tier: dict[str, Any]
+    usage: dict[str, int]
+    limits: dict[str, Any]
+
+
+class EntityReference(TypedDict):
+    id: str
+    uri: str
+    name: str
+    kind: str
+    previewUrl: NotRequired[str]
+    previewUrlExpiresAt: NotRequired[str]
+
+
+class AssetEntity(TypedDict):
+    id: str
+    uri: str
+    name: str
+    kind: str
+    count: int
+    assets: list[EntityReference]
+    cover: NotRequired[EntityReference | None]
+    coverAssetId: NotRequired[str]
+    voiceAsset: NotRequired[EntityReference]
+    description: NotRequired[str]
+    note: NotRequired[str]
+
+
+class AssetEntityList(TypedDict):
+    items: list[AssetEntity]
+    nextCursor: NotRequired[str]
+
+
+class EnhancedPrompt(TypedDict):
+    prompt: str
+    costUsd: str
+    taskId: str
+    settled: bool
+    replayed: bool
+
+
 class AsyncSparkRayStream:
     """The async counterpart of SparkRayStream: ``async for chunk in stream``.
 
@@ -2367,6 +2415,44 @@ class SparkRayClient(_Core):
             "POST", f"{JOBS_PREFIX}/files/{encoded}/commit", capability="run_models"
         )
 
+    def get_assets_usage(self) -> AssetsUsage:
+        return self._request(  # type: ignore[no-any-return]
+            "GET", f"{JOBS_PREFIX}/assets/usage", capability="read_assets",
+        )
+
+    def list_asset_entities(
+        self, *, kind: str | None = None, cursor: str | None = None, limit: int | None = None
+    ) -> AssetEntityList:
+        path = _with_query(f"{JOBS_PREFIX}/assets/entities", {
+            "kind": kind, "cursor": cursor, "limit": None if limit is None else str(limit),
+        })
+        return self._request("GET", path, capability="read_assets")  # type: ignore[no-any-return]
+
+    def get_asset_entity(self, entity_id: str) -> AssetEntity:
+        value = _require_identifier(entity_id, "entity_id")
+        if value in (".", ".."):
+            raise ValueError("invalid entity_id")
+        path = f"{JOBS_PREFIX}/assets/entities/{urllib.parse.quote(value, safe='')}"
+        return self._request("GET", path, capability="read_assets")  # type: ignore[no-any-return]
+
+    def enhance_prompt(
+        self, prompt: str, *, task_type: str | None = None, approach: str | None = None,
+        look: str | None = None, model: str | None = None, locale: str | None = None,
+        language: str | None = None, direction: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> EnhancedPrompt:
+        """Billable prompt rewrite. Reuse a key only for the same request."""
+        fields = {
+            "prompt": _require_text(prompt, "prompt"), "task": task_type, "approach": approach,
+            "look": look, "model": model, "locale": locale, "language": language,
+            "direction": direction,
+        }
+        return self._request(  # type: ignore[no-any-return]
+            "POST", f"{JOBS_PREFIX}/prompts/enhance", capability="run_models", retryable=False,
+            body={k: v for k, v in fields.items() if v is not None},
+            headers={"Idempotency-Key": _idempotency_key(idempotency_key)},
+        )
+
     def import_file(self, url: str, *, token: str | None = None) -> dict[str, Any]:
         """Import a remote weights file by URL; returns the same record as ``commit_file``.
 
@@ -2890,6 +2976,31 @@ class AsyncSparkRayClient(_Core):
 
     async def commit_file(self, file_id: str) -> dict[str, Any]:
         return await asyncio.to_thread(self._sync.commit_file, file_id)
+
+    async def get_assets_usage(self) -> AssetsUsage:
+        return await asyncio.to_thread(self._sync.get_assets_usage)
+
+    async def list_asset_entities(
+        self, *, kind: str | None = None, cursor: str | None = None, limit: int | None = None
+    ) -> AssetEntityList:
+        return await asyncio.to_thread(
+            self._sync.list_asset_entities, kind=kind, cursor=cursor, limit=limit,
+        )
+
+    async def get_asset_entity(self, entity_id: str) -> AssetEntity:
+        return await asyncio.to_thread(self._sync.get_asset_entity, entity_id)
+
+    async def enhance_prompt(
+        self, prompt: str, *, task_type: str | None = None, approach: str | None = None,
+        look: str | None = None, model: str | None = None, locale: str | None = None,
+        language: str | None = None, direction: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> EnhancedPrompt:
+        return await asyncio.to_thread(
+            self._sync.enhance_prompt, prompt, task_type=task_type, approach=approach, look=look,
+            model=model, locale=locale, language=language, direction=direction,
+            idempotency_key=idempotency_key,
+        )
 
     async def import_file(self, url: str, *, token: str | None = None) -> dict[str, Any]:
         return await asyncio.to_thread(self._sync.import_file, url, token=token)

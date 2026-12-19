@@ -10,8 +10,8 @@ info:
     The job surface under `/api/v1/jobs` remains available and reads and writes the same task
     records; quote, retry and text streaming exist only there.
 
-    **Authentication.** Every operation except the two anonymous catalog reads needs
-    `Authorization: Bearer sk-sr-…`. Each key carries capabilities (`run_models`, `read_tasks`,
+    **Authentication.** Every operation except anonymous catalog reads needs
+    `Authorization: Bearer sk-sr-…`. The Messages endpoint also accepts `x-api-key`. Each key carries capabilities (`run_models`, `read_tasks`,
     `read_usage`, `read_balance`, `read_assets`, `manage_assets`, `purge_tasks`); a route the key
     has no capability for answers 403. Model catalog reads need no capability, so they are a safe
     read-only connectivity check. A key only sees the tasks it created; another key's task ID
@@ -41,7 +41,7 @@ info:
     every network-level retry of that create. The same key with the same request returns the original
     task; the same key with a different request answers 409.
 
-    **Quotes.** `POST /api/v1/jobs/quote` is the only pre-spend price signal. A quote is an estimate:
+    **Quotes.** `POST /api/v1/jobs/quote` is the pre-spend price signal for generation. A quote is an estimate:
     it reserves nothing, creates nothing and does not fix the price. To guard a create, send the quoted
     `amountUsd` as `expectedCost`; the server rejects the create with 409 if it would reserve more.
 servers:
@@ -53,6 +53,7 @@ tags:
   - name: Models
   - name: Account
   - name: Media
+  - name: Prompts
   - name: Assets
     description: >-
       Long-lived private asset library of the key's workspace. Saved assets are referenced as
@@ -537,6 +538,25 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '429': { $ref: '#/components/responses/RateLimited' }
         '502': { $ref: '#/components/responses/BadGateway' }
+  /console/v1/catalog/prompt-enhance:
+    get:
+      tags: [Prompts]
+      operationId: getPromptEnhanceOffer
+      summary: Check availability and the maximum USD reservation for a prompt rewrite
+      security: []
+      responses:
+        '200':
+          description: Public offer. Check available and maxCostUsd before confirming a rewrite.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/EnvelopeBase'
+                  - type: object
+                    required: [data]
+                    properties:
+                      data: { $ref: '#/components/schemas/PromptEnhanceOffer' }
+
   /console/v1/catalog/models:
     get:
       tags: [Models]
@@ -752,6 +772,96 @@ paths:
         '413': { $ref: '#/components/responses/PayloadTooLarge' }
         '429': { $ref: '#/components/responses/RateLimited' }
         '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/assets/usage:
+    get:
+      tags: [Assets]
+      operationId: getAssetsUsage
+      summary: Read library storage usage and quota
+      description: Needs `read_assets`.
+      responses:
+        '200':
+          description: Read library storage usage and quota.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AssetsUsageEnvelope' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /api/v1/assets/entities:
+    get:
+      tags: [Assets]
+      operationId: listAssetEntities
+      summary: List library entities including Cast characters
+      description: Needs `read_assets`.
+      parameters:
+        - { name: kind, in: query, schema: { type: string, enum: [character, prop, environment, style, scene] } }
+        - { name: cursor, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 50 } }
+      responses:
+        '200':
+          description: List library entities including Cast characters.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AssetEntityListEnvelope' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /api/v1/assets/entities/{id}:
+    get:
+      tags: [Assets]
+      operationId: getAssetEntity
+      summary: Read a library entity and its reference assets
+      description: Needs `read_assets`.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: Read a library entity and its reference assets.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AssetEntityEnvelope' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /api/v1/prompts/enhance:
+    post:
+      tags: [Prompts]
+      operationId: enhancePrompt
+      summary: Enhance a prompt (billable)
+      description: |
+        Needs `run_models`. Read the anonymous prompt-enhance offer for the maximum reservation.
+        Reuse an Idempotency-Key only for the same rewrite. SDK taskType maps to the JSON field task.
+        Returns the rewritten prompt and billing details synchronously.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/EnhancePromptInput' }
+      responses:
+        '200':
+          description: Enhance a prompt (billable).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/EnhancedPromptEnvelope' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '402': { $ref: '#/components/responses/PaymentRequired' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
   /api/v1/assets/{assetId}:
     parameters:
       - { name: assetId, in: path, required: true, schema: { type: string, pattern: '^ast_' } }
@@ -917,10 +1027,13 @@ paths:
     post:
       tags: [OpenAI Compatible]
       operationId: createMessage
+      security:
+        - bearerAuth: []
+        - x-api-key: []
       summary: Anthropic Messages API on a SparkRay text model
       description: |
         Needs `run_models`. Anthropic Messages request and response format; `stream: true` returns an SSE
-        stream. Authentication uses `Authorization: Bearer` like every other operation. Errors produced by
+        stream. Send either `Authorization: Bearer` or `x-api-key`. Errors produced by
         SparkRay (authentication, permissions, balance, rate limit) use the `/v1` error object; errors from
         the model service are relayed in the shape they arrive in.
       parameters:
@@ -1216,6 +1329,10 @@ webhooks:
 
 components:
   securitySchemes:
+    x-api-key:
+      type: apiKey
+      in: header
+      name: x-api-key
     bearerAuth:
       type: http
       scheme: bearer
@@ -2165,6 +2282,173 @@ components:
         canDelete: { type: boolean }
         createdAt: { type: string, format: date-time }
         existing: { type: boolean, description: Present (true) on create when the same source was already saved. }
+    AssetTier:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string }
+        minTopupUsd: { type: string }
+        maxCount: { type: integer }
+        maxBytes: { type: integer }
+        maxFileBytes: { type: integer }
+    AssetsUsage:
+      type: object
+      required: [tier, count, bytes, limitBytes, maxBytes, maxCount, usage, limits, full]
+      properties:
+        tier: { $ref: '#/components/schemas/AssetTier' }
+        count: { type: integer }
+        bytes: { type: integer }
+        limitBytes: { type: integer }
+        maxBytes: { type: integer }
+        maxCount: { type: integer }
+        full: { type: boolean }
+        usage:
+          type: object
+          required: [count, bytes]
+          properties:
+            count: { type: integer }
+            bytes: { type: integer }
+        limits:
+          type: object
+          properties:
+            tier: { type: string }
+            maxCount: { type: integer }
+            maxBytes: { type: integer }
+            maxFileBytes: { type: integer }
+            globalMaxBytes: { type: integer }
+            nameMaxChars: { type: integer }
+        tiers: { type: array, items: { $ref: '#/components/schemas/AssetTier' } }
+        nextTier: { oneOf: [{ $ref: '#/components/schemas/AssetTier' }, { type: 'null' }] }
+        next: { oneOf: [{ $ref: '#/components/schemas/AssetTier' }, { type: 'null' }] }
+        lifetimeTopupUsd: { type: string }
+        topupToNextTierUsd: { type: string }
+        scope: { type: object, additionalProperties: true }
+        autoSave: { type: object, properties: { enabled: { type: boolean }, state: { type: string } } }
+    EntityReference:
+      type: object
+      required: [id, uri, kind, name]
+      properties:
+        id: { type: string }
+        uri: { type: string }
+        kind: { type: string }
+        name: { type: string }
+        previewUrl: { type: string, description: Temporary preview. Persist the stable uri instead. }
+        previewUrlExpiresAt: { type: string, format: date-time }
+        contentType: { type: string }
+        bytes: { type: integer }
+        width: { type: [integer, 'null'] }
+        height: { type: [integer, 'null'] }
+        durationSeconds: { type: [number, 'null'] }
+        model: { type: string }
+        modelName: { type: string }
+        source: { type: string }
+        sourceId: { type: string }
+        favorite: { type: boolean }
+        createdAt: { type: string, format: date-time }
+    AssetEntity:
+      type: object
+      required: [id, uri, kind, name, count, assets]
+      properties:
+        id: { type: string }
+        uri: { type: string, pattern: '^sparkray://p/' }
+        kind: { type: string, enum: [character, prop, environment, style, scene] }
+        name: { type: string }
+        note: { type: string }
+        description: { type: string }
+        count: { type: integer }
+        sortOrder: { type: integer }
+        coverAssetId: { type: string }
+        cover: { oneOf: [{ $ref: '#/components/schemas/EntityReference' }, { type: 'null' }] }
+        assets: { type: array, items: { $ref: '#/components/schemas/EntityReference' } }
+        voiceAssetId: { type: string }
+        voiceAsset: { $ref: '#/components/schemas/EntityReference' }
+        voicePresetId: { type: string }
+        voiceProvider: { type: string }
+        voiceId: { type: string }
+        voiceLabel: { type: string }
+        voicePreviewUrl: { type: string }
+        likenessConsentAt: { type: string, format: date-time }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+    AssetEntityList:
+      type: object
+      required: [items]
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/AssetEntity' } }
+        nextCursor: { type: string }
+    PromptEnhanceOffer:
+      type: object
+      required: [available, tasks]
+      properties:
+        available: { type: boolean }
+        typicalCostUsd: { type: string }
+        maxCostUsd: { type: string }
+        tasks: { type: array, items: { type: string } }
+        looks: { type: array, items: { type: string } }
+        lookTasks: { type: array, items: { type: string } }
+        approaches: { type: array, items: { type: string } }
+        maxPromptChars: { type: integer }
+        maxDirectionChars: { type: integer }
+    EnhancePromptInput:
+      type: object
+      required: [prompt]
+      properties:
+        prompt: { type: string, minLength: 1, maxLength: 4000 }
+        task:
+          description: Target task type (SDK taskType). Omit to infer from model.
+          type: string
+          enum: [character-animation, chat, image-edit, image-to-image, image-to-video, reference-to-video, text-to-image, text-to-video, video-edit, video-extend]
+        model: { type: string }
+        approach: { type: string, enum: [balanced, expand, tighten, polish, structure], default: balanced }
+        look: { type: string, enum: [cinematic, photoreal, anime, illustration, 3d-render, product-shot] }
+        locale: { type: string }
+        language: { type: string, enum: [same, en] }
+        direction: { type: string, maxLength: 1200 }
+    EnhancedPrompt:
+      type: object
+      required: [prompt, costUsd, settled, taskId, replayed]
+      properties:
+        prompt: { type: string }
+        costUsd: { type: string }
+        settled: { type: boolean }
+        taskId: { type: string }
+        replayed: { type: boolean }
+    AssetsUsageEnvelope:
+      allOf:
+        - $ref: '#/components/schemas/EnvelopeBase'
+        - type: object
+          required: [data]
+          properties:
+            code: { type: integer, const: 200 }
+            msg: { type: string, const: success }
+            data: { $ref: '#/components/schemas/AssetsUsage' }
+    AssetEntityListEnvelope:
+      allOf:
+        - $ref: '#/components/schemas/EnvelopeBase'
+        - type: object
+          required: [data]
+          properties:
+            code: { type: integer, const: 200 }
+            msg: { type: string, const: success }
+            data: { $ref: '#/components/schemas/AssetEntityList' }
+    AssetEntityEnvelope:
+      allOf:
+        - $ref: '#/components/schemas/EnvelopeBase'
+        - type: object
+          required: [data]
+          properties:
+            code: { type: integer, const: 200 }
+            msg: { type: string, const: success }
+            data: { $ref: '#/components/schemas/AssetEntity' }
+    EnhancedPromptEnvelope:
+      allOf:
+        - $ref: '#/components/schemas/EnvelopeBase'
+        - type: object
+          required: [data]
+          properties:
+            code: { type: integer, const: 200 }
+            msg: { type: string, const: success }
+            data: { $ref: '#/components/schemas/EnhancedPrompt' }
     AssetEnvelope:
       allOf:
         - $ref: '#/components/schemas/EnvelopeBase'
