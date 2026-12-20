@@ -324,3 +324,11 @@ Also available in [TypeScript](https://github.com/sparkray-ai/sparkray-sdk) · *
 
 </sub>
 </div>
+
+## Local batches and downloads
+
+Use `client.run_batch([{"model": model, "input": params}], max_total_cost_usd="1.25", concurrency=4)`
+to quote every row and check the combined worst case before any paid create. Results follow
+manifest order. Reuse the same rows and `batch_id` on replay. Changing either changes the
+idempotency keys and can create new paid tasks. Use `client.download_outputs(task, "out")`
+to save available files without overwriting existing ones. Await both calls on the async client.

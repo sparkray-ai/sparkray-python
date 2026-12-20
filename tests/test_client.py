@@ -1006,5 +1006,108 @@ class HardeningTests(unittest.TestCase):
             self.assertFalse(hasattr(client_module, name), f"{name} must not exist")
 
 
+class BatchHelpersTest(unittest.IsolatedAsyncioTestCase):
+    rows = [{"model": "image", "input": {"seed": n}} for n in [1, 2, 1]]
+
+    def setUp(self):
+        self.keys = []
+        self.quoted = 0
+        self.price = "0.2"
+
+    def transport(self, method, url, headers, body, timeout):
+        if url.endswith("/jobs/quote"):
+            self.quoted += 1
+            return envelope({"amountUsd": "0.10", "maxAmountUsd": self.price})
+        if url.endswith("/v1/tasks"):
+            self.assertEqual(self.quoted % 3, 0)
+            self.assertEqual(json.loads(body)["expectedCost"], "0.10")
+            self.keys.append(headers["Idempotency-Key"])
+            return bare(record(f"sr_{len(self.keys)}", state="queued"), 202)
+        if "/v1/tasks/" in url:
+            return bare(record(url.split("/")[-1], state="succeeded"))
+        if url.endswith("/download-url"):
+            return envelope({"key": "../a.png", "url": "https://files.test/a"})
+        self.assertEqual(url, "https://files.test/a")
+        self.assertEqual(headers, {})
+        return 200, {}, b"image"
+
+    async def test_combined_ceiling_and_replay(self):
+        sync = client_module.SparkRayClient(KEY, transport=self.transport)
+        client = client_module.AsyncSparkRayClient(KEY, transport=self.transport)
+        with self.assertRaises(client_module.SparkRayBudgetExceededError):
+            sync.run_batch(self.rows, max_total_cost_usd="0.599999999")
+        with self.assertRaises(client_module.SparkRayBudgetExceededError):
+            await client.run_batch(self.rows, max_total_cost_usd="0.5")
+        self.assertFalse(self.keys)
+        tasks = sync.run_batch(self.rows, max_total_cost_usd="0.6", concurrency=1)
+        self.assertEqual([t["taskId"] for t in tasks], ["sr_1", "sr_2", "sr_3"])
+        await client.runBatch(self.rows, maxTotalCostUsd="0.6", concurrency=2)
+        self.assertEqual(len(set(self.keys)), 3)
+        self.assertCountEqual(self.keys[:3], self.keys[3:])
+
+    async def test_bad_quote_or_concurrency_creates_nothing(self):
+        client = client_module.AsyncSparkRayClient(KEY, transport=self.transport)
+        with self.assertRaises(ValueError):
+            await client.run_batch(self.rows, max_total_cost_usd="1", concurrency=0)
+        self.price = "unavailable"
+        with self.assertRaises(client_module.SparkRayQuoteUnusableError):
+            await client.run_batch(self.rows, max_total_cost_usd="1")
+        self.assertFalse(self.keys)
+
+    async def test_downloads_no_auth_or_overwrite(self):
+        import tempfile
+
+        sync = client_module.SparkRayClient(KEY, transport=self.transport)
+        client = client_module.AsyncSparkRayClient(KEY, transport=self.transport)
+        task = record(output={"assets": [{"key": "../a.png"}, {"key": "b", "unavailable": True}]})
+        with tempfile.TemporaryDirectory() as folder:
+            paths = sync.download_outputs(task, folder)
+            self.assertEqual(paths, [pathlib.Path(folder) / "sr_1-1-a.png"])
+            self.assertEqual(paths[0].read_bytes(), b"image")
+            with self.assertRaises(FileExistsError):
+                await client.download_outputs(task, folder)
+            paths = await client.downloadOutputs(task, pathlib.Path(folder) / "other")
+            self.assertEqual(paths[0].read_bytes(), b"image")
+
+    async def test_failed_download_cleans_up_and_retry_succeeds(self):
+        import tempfile
+
+        task = record(output={"assets": [
+            {"url": "https://files.test/a"}, {"url": "http://files.test/b"},
+        ]})
+        client = client_module.SparkRayClient(KEY, transport=self.transport)
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaises(ValueError):
+                client.downloadOutputs(task, folder)
+            self.assertEqual(list(pathlib.Path(folder).iterdir()), [])
+
+    async def test_async_and_sync_concurrency_are_bounded(self):
+        import threading
+        import time
+
+        lock = threading.Lock()
+        active = peak = 0
+
+        def transport(method, url, headers, body, timeout):
+            nonlocal active, peak
+            if not url.endswith("/v1/tasks"):
+                return self.transport(method, url, headers, body, timeout)
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            time.sleep(0.02)
+            with lock:
+                active -= 1
+            return self.transport(method, url, headers, body, timeout)
+
+        sync = client_module.SparkRayClient(KEY, transport=transport)
+        sync.runBatch(self.rows, maxTotalCostUsd="1", concurrency=2)
+        self.assertEqual(peak, 2)
+        peak = 0
+        client = client_module.AsyncSparkRayClient(KEY, transport=transport)
+        await client.run_batch(self.rows, max_total_cost_usd="1", concurrency=2)
+        self.assertEqual(peak, 2)
+
+
 if __name__ == "__main__":
     unittest.main()

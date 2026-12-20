@@ -24,6 +24,8 @@ import http.client
 import json
 import os
 import random
+import re
+import shutil
 import time
 import urllib.error
 import urllib.parse
@@ -38,9 +40,11 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 from types import TracebackType
 from typing import Any, NotRequired, TypedDict
 
@@ -1600,7 +1604,9 @@ class _Core:
             if remaining < 1.0:
                 break
             try:
-                task = yield ("get", task_id, min(self.request_timeout_seconds, remaining))
+                task: dict[str, Any] = yield (
+                    "get", task_id, min(self.request_timeout_seconds, remaining)
+                )
             except Exception as error:
                 # One failed poll is not the end of the wait: transient errors (network, 429, 5xx)
                 # are retried inside the same deadline. Anything else is the caller's to see.
@@ -1661,6 +1667,71 @@ class _Core:
         if not wait:
             return created  # type: ignore[no-any-return]
         return (yield from self._wait_steps(created["taskId"], timeout_seconds, True))
+
+
+def _batch_rows(
+    rows: Sequence[Mapping[str, Any]], concurrency: int, batch_id: str,
+) -> list[dict[str, Any]]:
+    if type(concurrency) is not int or not 1 <= concurrency <= 64:
+        raise ValueError("concurrency must be between 1 and 64")
+    if not rows:
+        raise ValueError("provide at least one row")
+    # Freeze caller-owned inputs before quoting. Duplicate rows still need distinct keys.
+    snapshot: list[dict[str, Any]] = json.loads(json.dumps(list(rows), allow_nan=False))
+    digest = hashlib.sha256(
+        json.dumps(
+            [batch_id, snapshot], sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+        ).encode()
+    ).hexdigest()
+    for index, row in enumerate(snapshot):
+        if not isinstance(row, dict) or not isinstance(row.get("input", {}), dict):
+            raise ValueError("each row needs a model and an input object")
+        row["model"] = _require_identifier(row.get("model", ""), "model")
+        row["input"] = row.get("input", {})
+        row["key"] = f"batch-{digest}-{index}"
+    return snapshot
+
+
+def _batch_guard(quotes: list[dict[str, Any]], ceiling: Decimal) -> list[QuoteCheck]:
+    checks = []
+    for quote in quotes:
+        if quote.get("currency", "USD") != "USD":
+            raise SparkRayQuoteUnusableError("expected USD quotes")
+        if quote.get("maxAmountUsd") not in (None, ""):
+            check_quote({"amountUsd": quote["maxAmountUsd"]})
+        checks.append(check_quote(quote))
+    total = sum((item.worst_case_usd for item in checks), Decimal(0))
+    check_quote({"amountUsd": str(total)}, ceiling)
+    return checks
+
+
+def _download_file(
+    ticket: Mapping[str, Any], task_id: str, directory: Path, index: int, timeout: float,
+    transport: Transport,
+) -> Path:
+    url = str(ticket.get("url", ""))
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+        raise ValueError("expected an HTTPS download URL")
+    name = str(ticket.get("key") or parsed.path).split("/")[-1] or "output"
+    filename = re.sub(r"[^a-zA-Z0-9_.-]", "_", f"{task_id}-{index}-{name}")
+    path = directory / filename
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as output:
+            if transport is _urllib_transport:
+                # Stream media separately from the capped JSON transport. No API headers.
+                with urllib.request.urlopen(url, timeout=timeout) as response:
+                    shutil.copyfileobj(response, output)
+            else:
+                status, _, data = transport("GET", url, {}, None, timeout)
+                if not 200 <= status < 300:
+                    raise OSError(f"download failed (HTTP {status})")
+                output.write(data)
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+    return path
 
 
 # ── Asset library ─────────────────────────────────────────────────────────
@@ -2318,6 +2389,70 @@ class SparkRayClient(_Core):
         )
         return _drive(steps, self._perform)
 
+    def run_batch(
+        self, rows: Sequence[Mapping[str, Any]], *, max_total_cost_usd: UsdAmount,
+        concurrency: int = 4, batch_id: str = "",
+    ) -> list[dict[str, Any]]:
+        """Quote all rows, bound combined exposure, then create and wait in manifest order."""
+        ceiling = _positive_usd(max_total_cost_usd, "max_total_cost_usd")
+        snapshot = _batch_rows(rows, concurrency, batch_id)
+
+        def quote(row: dict[str, Any]) -> dict[str, Any]:
+            return self.quote_task(model=row["model"], input_data=row["input"])
+
+        def run_row(index: int) -> dict[str, Any]:
+            row = snapshot[index]
+            task = self.create_task(
+                model=row["model"], input_data=row["input"], idempotency_key=row["key"],
+                expected_cost=checks[index].expected_cost,
+            )
+            return self.wait_for_terminal(task["taskId"], raise_on_failure=True)
+
+        results: list[dict[str, Any]] = []
+        with ThreadPoolExecutor(max_workers=concurrency) as pool:
+            checks = _batch_guard(list(pool.map(quote, snapshot)), ceiling)
+            for start in range(0, len(snapshot), concurrency):
+                indices = range(start, min(start + concurrency, len(snapshot)))
+                results.extend(pool.map(run_row, indices))
+        return results
+
+    def download_outputs(
+        self, task: Mapping[str, Any], directory: str | os.PathLike[str],
+    ) -> list[Path]:
+        """Download available outputs with fresh links, refusing to overwrite existing files."""
+        folder = Path(directory)
+        folder.mkdir(parents=True, exist_ok=True)
+        assets = output_assets(task) or [{"url": url} for url in output_urls(task)]
+        paths: list[Path] = []
+        try:
+            for index, asset in enumerate(assets, 1):
+                if asset.get("pending") or asset.get("unavailable"):
+                    continue
+                ticket = (
+                    self.create_download_url(task["taskId"], asset["key"])
+                    if asset.get("key") else asset
+                )
+                paths.append(_download_file(
+                    ticket, task["taskId"], folder, index,
+                    self.upload_timeout_seconds, self.transport,
+                ))
+        except BaseException:
+            for path in paths:
+                path.unlink(missing_ok=True)
+            raise
+        return paths
+
+    def runBatch(
+        self, rows: Sequence[Mapping[str, Any]], *, maxTotalCostUsd: UsdAmount,
+        concurrency: int = 4, batchId: str = "",
+    ) -> list[dict[str, Any]]:
+        """Equivalent to run_batch with the TypeScript option names."""
+        return self.run_batch(
+            rows, max_total_cost_usd=maxTotalCostUsd, concurrency=concurrency, batch_id=batchId,
+        )
+
+    downloadOutputs = download_outputs
+
     def _perform(self, action: Action) -> Any:
         kind = action[0]
         if kind == "get":
@@ -2942,6 +3077,55 @@ class AsyncSparkRayClient(_Core):
             timeout_seconds=timeout_seconds,
         )
         return await _drive_async(steps, self._perform)
+
+    async def run_batch(
+        self, rows: Sequence[Mapping[str, Any]], *, max_total_cost_usd: UsdAmount,
+        concurrency: int = 4, batch_id: str = "",
+    ) -> list[dict[str, Any]]:
+        """Async batch. A cancelled quote stage cannot continue into paid work."""
+        ceiling = _positive_usd(max_total_cost_usd, "max_total_cost_usd")
+        snapshot = _batch_rows(rows, concurrency, batch_id)
+        quotes = []
+        for start in range(0, len(snapshot), concurrency):
+            quotes.extend(await asyncio.gather(*(
+                self.quote_task(model=row["model"], input_data=row["input"])
+                for row in snapshot[start:start + concurrency]
+            )))
+        checks = _batch_guard(quotes, ceiling)
+
+        async def run_row(index: int) -> dict[str, Any]:
+            row = snapshot[index]
+            task = await self.create_task(
+                model=row["model"], input_data=row["input"], idempotency_key=row["key"],
+                expected_cost=checks[index].expected_cost,
+            )
+            return await self.wait_for_terminal(task["taskId"], raise_on_failure=True)
+
+        results = []
+        for start in range(0, len(snapshot), concurrency):
+            indices = range(start, min(start + concurrency, len(snapshot)))
+            group = await asyncio.gather(*(run_row(i) for i in indices), return_exceptions=True)
+            for result in group:
+                if isinstance(result, BaseException):
+                    raise result
+                results.append(result)
+        return results
+
+    async def download_outputs(
+        self, task: Mapping[str, Any], directory: str | os.PathLike[str],
+    ) -> list[Path]:
+        return await asyncio.to_thread(self._sync.download_outputs, task, directory)
+
+    async def runBatch(
+        self, rows: Sequence[Mapping[str, Any]], *, maxTotalCostUsd: UsdAmount,
+        concurrency: int = 4, batchId: str = "",
+    ) -> list[dict[str, Any]]:
+        """Equivalent to run_batch with the TypeScript option names."""
+        return await self.run_batch(
+            rows, max_total_cost_usd=maxTotalCostUsd, concurrency=concurrency, batch_id=batchId,
+        )
+
+    downloadOutputs = download_outputs
 
     async def _perform(self, action: Action) -> Any:
         kind = action[0]
