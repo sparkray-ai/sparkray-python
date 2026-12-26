@@ -1,6 +1,18 @@
 # Changelog
 
-## 0.2.0 — Unreleased
+## 0.2.1 — 2026-12-26
+
+### Changed
+
+- Hardened sync and async `wait_for_terminal`: disabled nested `get_task` retries, raised default progressive backoff cap to 20 s with post-clamp jitter, honored `Retry-After` (delta-seconds and HTTP-date, +0..20% jitter) and `X-SparkRay-Poll-After-Ms` hints while respecting explicit caller intervals, handled transient HTML 502/503/504 responses, and capped the final sleep before deadline.
+- Replaced per-request `urllib` connections with a thread-safe stdlib `http.client` persistent connection pool with proxy (`HTTP(S)_PROXY`/`NO_PROXY`) support, gzip decompression with 8 MiB cap, fork-safe socket resets, chunked streaming `upload_file`, and a dedicated bounded `ThreadPoolExecutor` in `AsyncSparkRayClient`.
+- Replaced chunk-barrier batching in sync and async `run_batch` with a sliding concurrency worker pool preserving manifest order and error semantics.
+
+### Fixed
+
+- Avoided blocking the `asyncio` event loop in `AsyncSparkRayClient.aclose()`, propagated `contextvars` into executor calls, ignored unsupported non-HTTP(S) schemes on `ALL_PROXY` fallback while redacting proxy credentials from errors, checked gzip EOF while preserving non-2xx status codes on corrupt gzip bodies, and drained all completed futures before submitting in sync `run_batch`.
+
+## 0.2.0 — 2026-12-21
 
 ### Added
 - Sync and async `get_assets_usage`, `list_asset_entities`, `get_asset_entity` and paid `enhance_prompt`.

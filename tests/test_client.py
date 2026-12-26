@@ -969,7 +969,7 @@ class HardeningTests(unittest.TestCase):
         make_client(transport).get_task("sr_1")
         agent = transport.calls[0][2]["User-Agent"]
         self.assertEqual(agent, f"sparkray-python/{client_module.__version__}")
-        self.assertEqual(client_module.__version__, "0.2.0")
+        self.assertEqual(client_module.__version__, "0.2.1")
 
     def test_an_unbounded_response_body_is_refused_instead_of_buffered(self):
         class EndlessStream:

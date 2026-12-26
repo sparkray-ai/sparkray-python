@@ -230,7 +230,7 @@ class HierarchyTests(unittest.TestCase):
 
         for name in sparkray.__all__:
             self.assertTrue(hasattr(sparkray, name), name)
-        self.assertEqual(sparkray.__version__, "0.2.0")
+        self.assertEqual(sparkray.__version__, "0.2.1")
 
 
 if __name__ == "__main__":
