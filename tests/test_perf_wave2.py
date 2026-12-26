@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextvars
 import gzip
 import http.server
 import json
@@ -15,6 +16,7 @@ import ssl
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
@@ -581,6 +583,98 @@ class ConnectionPoolAndStreamingTests(unittest.TestCase):
         ):
             self.assertIsNone(_client._resolve_proxy("http", "127.0.0.1", 9999))
 
+    def test_all_proxy_socks5_is_ignored_and_direct_http_succeeds(self):
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format, *args):
+                return
+
+            def do_GET(self):
+                body = b'{"object":"list","data":[{"direct":true}]}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        _, port = self._start_server(Handler)
+        with mock.patch.dict(
+            os.environ,
+            {
+                "ALL_PROXY": "socks5://127.0.0.1:1080",
+                "all_proxy": "socks5://127.0.0.1:1080",
+                "HTTP_PROXY": "",
+                "HTTPS_PROXY": "",
+                "NO_PROXY": "",
+                "no_proxy": "",
+            },
+            clear=False,
+        ):
+            # Remove explicit empty overrides so ALL_PROXY is actually consulted.
+            os.environ.pop("HTTP_PROXY", None)
+            os.environ.pop("HTTPS_PROXY", None)
+            with SparkRayClient(KEY, base_url=f"http://127.0.0.1:{port}", max_retries=0) as client:
+                res = client.list_model_ids()
+            self.assertTrue(res["data"][0]["direct"])
+
+        # Explicit HTTPS_PROXY=socks5://user:secret@... raises clear error without leaking creds.
+        with mock.patch.dict(
+            os.environ,
+            {
+                "HTTPS_PROXY": "socks5://alice:topsecret@127.0.0.1:1080",
+                "NO_PROXY": "",
+                "no_proxy": "",
+            },
+            clear=False,
+        ):
+            with (
+                SparkRayClient(KEY, base_url="https://api.sparkray.ai", max_retries=0) as client,
+                self.assertRaises(sparkray.SparkRayConnectionError) as caught,
+            ):
+                client.list_model_ids()
+            msg = str(caught.exception)
+            self.assertIn("socks5", msg)
+            self.assertNotIn("alice", msg)
+            self.assertNotIn("topsecret", msg)
+
+    def test_broken_gzip_on_502_preserves_http_status_for_wait_retry(self):
+        attempts = [0]
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format, *args):
+                return
+
+            def do_GET(self):
+                attempts[0] += 1
+                if attempts[0] == 1:
+                    body = b"<html>plain bad gateway claiming gzip</html>"
+                    self.send_response(502)
+                    self.send_header("Content-Encoding", "gzip")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                body = json.dumps(record("sr_gz502", "succeeded")).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        _, port = self._start_server(Handler)
+        with SparkRayClient(
+            KEY,
+            base_url=f"http://127.0.0.1:{port}",
+            sleep=lambda _: None,
+            max_retries=0,
+        ) as client:
+            result = client.wait_for_terminal("sr_gz502", timeout_seconds=60.0)
+        self.assertEqual(result["state"], "succeeded")
+        self.assertEqual(attempts[0], 2)
+
     def test_upload_file_streams_in_bounded_chunks_without_full_ram_read(self):
         received = bytearray()
         received_headers: dict[str, str] = {}
@@ -808,6 +902,60 @@ class DedicatedExecutorAndSlidingBatchTests(unittest.IsolatedAsyncioTestCase):
             release_blocker.set()
             await blocker_task
             tiny_default.shutdown(wait=True)
+
+    async def test_aclose_does_not_freeze_event_loop_while_worker_in_flight(self):
+        release_worker = threading.Event()
+        worker_started = threading.Event()
+
+        def slow_transport(method, url, headers, body, timeout):
+            worker_started.set()
+            release_worker.wait(timeout=3.0)
+            return bare({"object": "list", "data": []})
+
+        heartbeats = 0
+        stop_heartbeat = asyncio.Event()
+
+        async def heartbeat() -> None:
+            nonlocal heartbeats
+            while not stop_heartbeat.is_set():
+                heartbeats += 1
+                await asyncio.sleep(0.01)
+
+        hb_task = asyncio.create_task(heartbeat())
+        try:
+            t0 = time.monotonic()
+            with self.assertRaises(asyncio.TimeoutError):
+                async with AsyncSparkRayClient(
+                    KEY, transport=slow_transport, max_workers=2, max_retries=0
+                ) as client:
+                    await asyncio.wait_for(client.list_model_ids(), timeout=0.05)
+            elapsed = time.monotonic() - t0
+            # __aexit__/aclose must return promptly without waiting 3s for slow_transport!
+            self.assertLess(elapsed, 0.5)
+            self.assertTrue(worker_started.is_set())
+            before = heartbeats
+            await asyncio.sleep(0.05)
+            self.assertGreater(heartbeats, before)
+        finally:
+            release_worker.set()
+            stop_heartbeat.set()
+            await hb_task
+
+    async def test_async_client_propagates_contextvars_to_worker_thread(self):
+        trace_id: contextvars.ContextVar[str] = contextvars.ContextVar("trace_id", default="unset")
+        observed: list[str] = []
+
+        def transport(method, url, headers, body, timeout):
+            observed.append(trace_id.get())
+            return bare({"object": "list", "data": []})
+
+        token = trace_id.set("req-trace-42")
+        try:
+            async with AsyncSparkRayClient(KEY, transport=transport, max_retries=0) as client:
+                await client.list_model_ids()
+        finally:
+            trace_id.reset(token)
+        self.assertEqual(observed, ["req-trace-42"])
 
     def test_sync_run_batch_uses_sliding_concurrency_pool_not_chunk_barrier(self):
         # Row 0 waits until rows 1, 2, AND 3 have all finished!

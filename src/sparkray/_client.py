@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import contextvars
 import functools
 import hashlib
 import hmac
@@ -798,6 +799,8 @@ def _read_gzip_capped(stream: Any, limit: int = MAX_RESPONSE_BYTES) -> bytes:
             f"response body exceeded the local {limit}-byte ceiling; "
             "refusing to buffer an unbounded response"
         )
+    if not decompressor.eof:
+        raise SparkRayApiError("gzip response body was truncated")
     if tail:
         chunks.append(tail)
     return b"".join(chunks)
@@ -815,7 +818,14 @@ def _read_http_response_body(
         return b""
     encoding = (_header(headers, "Content-Encoding") or "").strip().lower()
     if encoding in {"gzip", "x-gzip"}:
-        return _read_gzip_capped(response, limit=limit)
+        try:
+            return _read_gzip_capped(response, limit=limit)
+        except SparkRayApiError:
+            # On non-2xx gateway errors (e.g. a broken 502/503 claiming gzip), preserve the HTTP
+            # status so callers and wait loops still classify it as a retryable server error.
+            if not 200 <= response.status < 300:
+                return b""
+            raise
     return _read_capped(response, limit=limit)
 
 
@@ -825,26 +835,44 @@ def _format_host_header(host: str, port: int, scheme: str) -> str:
     return formatted if port == default_port else f"{formatted}:{port}"
 
 
+def _proxy_scheme(proxy_url: str) -> str:
+    raw = proxy_url.strip()
+    if "://" not in raw:
+        return "http"
+    return urllib.parse.urlsplit(raw).scheme.lower()
+
+
 def _resolve_proxy(scheme: str, host: str, port: int) -> str | None:
     """Resolve HTTP(S)_PROXY while honouring NO_PROXY and platform proxy settings."""
     host_port = f"{host}:{port}"
     env_proxies = urllib.request.getproxies_environment()
     bypass_env = getattr(urllib.request, "proxy_bypass_environment", None)
-    if callable(bypass_env) and bypass_env(host_port, env_proxies):
+    if callable(bypass_env) and (
+        bypass_env(host_port, env_proxies) or bypass_env(host, env_proxies)
+    ):
         return None
     # Explicit empty env var disables proxy for that scheme (matches curl/requests/urllib).
     for env_name in (f"{scheme}_proxy", f"{scheme.upper()}_PROXY"):
         if env_name in os.environ and not os.environ[env_name].strip():
             return None
-    proxy = env_proxies.get(scheme) or env_proxies.get("all")
-    if proxy:
-        return proxy
-    if any(key in env_proxies for key in ("http", "https", "all")):
+    explicit = env_proxies.get(scheme)
+    if explicit:
+        return explicit
+    # Baseline urllib ignores ALL_PROXY (e.g. ALL_PROXY=socks5://...) and connects directly.
+    # Only fall back to ALL_PROXY when it specifies an HTTP or HTTPS proxy.
+    all_proxy = env_proxies.get("all")
+    if all_proxy and _proxy_scheme(all_proxy) in {"http", "https"}:
+        return all_proxy
+    if any(key in env_proxies for key in ("http", "https")):
         return None
-    if urllib.request.proxy_bypass(host_port):
+    # Pass bare host (without :port) so macOS sysconf wildcard bypass rules (*.example.com) match.
+    if urllib.request.proxy_bypass(host):
         return None
     sys_proxies = urllib.request.getproxies()
-    return sys_proxies.get(scheme)
+    sys_proxy = sys_proxies.get(scheme)
+    if sys_proxy and _proxy_scheme(sys_proxy) in {"http", "https"}:
+        return sys_proxy
+    return None
 
 
 def _parse_proxy_url(proxy_url: str) -> tuple[str, str, int, str | None]:
@@ -852,9 +880,13 @@ def _parse_proxy_url(proxy_url: str) -> tuple[str, str, int, str | None]:
     if "://" not in raw:
         raw = f"http://{raw}"
     parsed = urllib.parse.urlsplit(raw)
-    if not parsed.hostname:
-        raise SparkRayConnectionError(f"invalid proxy URL: {proxy_url!r}")
     scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"}:
+        raise SparkRayConnectionError(
+            f"unsupported proxy scheme {scheme!r}; only HTTP and HTTPS proxies are supported"
+        )
+    if not parsed.hostname:
+        raise SparkRayConnectionError("invalid proxy URL: missing host")
     port = parsed.port or (443 if scheme == "https" else 80)
     auth: str | None = None
     if parsed.username is not None:
@@ -917,6 +949,16 @@ class _ConnectionPool:
             tuple[str, str, int, str | None], deque[tuple[http.client.HTTPConnection, float]]
         ] = {}
         self._closed = False
+        self._pid = os.getpid()
+
+    def _reset_if_forked_locked(self) -> list[http.client.HTTPConnection]:
+        current_pid = os.getpid()
+        if current_pid == self._pid:
+            return []
+        self._pid = current_pid
+        inherited = [conn for bucket in self._idle.values() for conn, _ in bucket]
+        self._idle.clear()
+        return inherited
 
     def _new_connection(
         self,
@@ -965,6 +1007,7 @@ class _ConnectionPool:
         stale: list[http.client.HTTPConnection] = []
         chosen: http.client.HTTPConnection | None = None
         with self._lock:
+            stale.extend(self._reset_if_forked_locked())
             bucket = self._idle.get(key)
             if bucket:
                 while bucket:
@@ -992,17 +1035,19 @@ class _ConnectionPool:
         key: tuple[str, str, int, str | None],
         conn: http.client.HTTPConnection,
     ) -> None:
-        evicted: http.client.HTTPConnection | None = None
+        to_close: list[http.client.HTTPConnection] = []
         with self._lock:
+            to_close.extend(self._reset_if_forked_locked())
             if self._closed or conn.sock is None:
-                evicted = conn
+                to_close.append(conn)
             else:
                 bucket = self._idle.setdefault(key, deque())
                 if len(bucket) >= self._max_idle_per_host:
                     evicted, _ = bucket.popleft()
+                    to_close.append(evicted)
                 bucket.append((conn, self._monotonic()))
-        if evicted is not None:
-            self._close_quietly(evicted)
+        for dead in to_close:
+            self._close_quietly(dead)
 
     @staticmethod
     def _close_quietly(conn: http.client.HTTPConnection) -> None:
@@ -2353,7 +2398,13 @@ class _Core:
                 raw_delay = self._hint_jitter(poll_hint)
             else:
                 raw_delay = self._jitter(min(current_interval, effective_max))
-            delay = min(raw_delay, remaining_after)
+            # Avoid a long final blind spot: if sleeping raw_delay would push remaining budget
+            # below 1 s while we still have > 2 s left, wake ~1.5 s before the deadline for one
+            # final check.
+            if remaining_after > 2.0 and raw_delay > remaining_after - 1.5:
+                delay = max(0.0, remaining_after - 1.5)
+            else:
+                delay = min(raw_delay, remaining_after)
             if delay > 0:
                 yield ("sleep", delay)
             current_interval = min(current_interval * 1.5, effective_max)
@@ -3225,6 +3276,7 @@ class SparkRayClient(_Core):
                 next_index += 1
             while pending:
                 done, _ = wait_futures(pending.keys(), return_when=FIRST_COMPLETED)
+                # Inspect every completed future in this batch before submitting any new paid row.
                 for future in done:
                     idx = pending.pop(future)
                     try:
@@ -3232,10 +3284,13 @@ class SparkRayClient(_Core):
                     except BaseException as error:
                         if first_error is None or idx < first_error[0]:
                             first_error = (idx, error)
-                        continue
-                    if first_error is None and next_index < len(snapshot):
-                        pending[pool.submit(run_row, next_index)] = next_index
-                        next_index += 1
+                while (
+                    first_error is None
+                    and next_index < len(snapshot)
+                    and len(pending) < concurrency
+                ):
+                    pending[pool.submit(run_row, next_index)] = next_index
+                    next_index += 1
             if first_error is not None:
                 raise first_error[1]
         return [item for item in results if item is not None]
@@ -3881,21 +3936,22 @@ class AsyncSparkRayClient(_Core):
         if self._closed:
             raise RuntimeError("AsyncSparkRayClient is closed")
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
-            self._executor, functools.partial(func, *args, **kwargs)
-        )
+        ctx = contextvars.copy_context()
+        call = functools.partial(ctx.run, func, *args, **kwargs)
+        return await loop.run_in_executor(self._executor, call)
 
     @property
     def base_url(self) -> str:
         return self._sync.base_url
 
     async def aclose(self) -> None:
-        """Close pooled connections and shut down the dedicated worker executor."""
+        """Close pooled connections and shut down the dedicated worker executor without blocking
+        the event loop."""
         if self._closed:
             return
         self._closed = True
         self._sync.close()
-        self._executor.shutdown(wait=True)
+        self._executor.shutdown(wait=False)
 
     async def __aenter__(self) -> AsyncSparkRayClient:
         return self
