@@ -18,19 +18,29 @@ travels as decimal strings; it is never compared as a binary float.
 from __future__ import annotations
 
 import asyncio
+import base64
+import contextlib
+import functools
 import hashlib
 import hmac
 import http.client
 import json
+import math
 import os
 import random
 import re
+import select
 import shutil
+import ssl
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import weakref
+import zlib
+from collections import deque
 from collections.abc import (
     AsyncIterator,
     Callable,
@@ -40,13 +50,15 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor
+from concurrent.futures import wait as wait_futures
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from types import TracebackType
-from typing import Any, NotRequired, TypedDict
+from typing import IO, Any, NotRequired, TypedDict
 
 # The API origin. Unified endpoints live under /v1, the job surface under /api/v1; the client
 # picks the right prefix for every call.
@@ -66,7 +78,16 @@ TASK_DEADLINE_SECONDS = 20.0 * 60.0
 WAIT_GRACE_SECONDS = 60.0
 WAIT_TIMEOUT_SECONDS = TASK_DEADLINE_SECONDS + WAIT_GRACE_SECONDS
 POLL_INITIAL_SECONDS = 2.0
-POLL_MAX_SECONDS = 5.0
+POLL_MAX_SECONDS = 20.0
+POLL_HINT_HEADER = "X-SparkRay-Poll-After-Ms"
+POLL_HINT_MIN_SECONDS = 0.5
+POLL_HINT_MAX_SECONDS = 30.0
+POLL_ERROR_BASE_SECONDS = 3.0
+POLL_ERROR_CAP_SECONDS = 30.0
+_MAX_PARSED_RETRY_AFTER_SECONDS = 365.0 * 86400.0
+DEFAULT_POOL_MAX_IDLE_PER_HOST = 32
+DEFAULT_POOL_IDLE_TIMEOUT_SECONDS = 60.0
+DEFAULT_ASYNC_MAX_WORKERS = 32
 TERMINAL_STATES = frozenset({"succeeded", "failed", "canceled", "expired"})
 ACTIVE_STATES = frozenset({"queued", "running"})
 FAILED_STATES = TERMINAL_STATES - {"succeeded"}
@@ -735,6 +756,563 @@ def _read_capped(stream: Any, limit: int = MAX_RESPONSE_BYTES) -> bytes:
     return b"".join(chunks)
 
 
+def _read_gzip_capped(stream: Any, limit: int = MAX_RESPONSE_BYTES) -> bytes:
+    """Decompress a gzip response incrementally, enforcing ``limit`` on both compressed and
+    decompressed bytes so a zip bomb cannot exhaust memory."""
+    decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    chunks: list[bytes] = []
+    compressed_read = 0
+    decompressed_read = 0
+    while True:
+        chunk = stream.read(_READ_CHUNK)
+        if not chunk:
+            break
+        compressed_read += len(chunk)
+        if compressed_read > limit:
+            raise SparkRayApiError(
+                f"response body exceeded the local {limit}-byte ceiling; "
+                "refusing to buffer an unbounded response"
+            )
+        remaining = limit - decompressed_read
+        try:
+            out = decompressor.decompress(chunk, remaining + 1)
+        except zlib.error as error:
+            raise SparkRayApiError(f"failed to decode gzip response body: {error}") from error
+        decompressed_read += len(out)
+        if decompressed_read > limit or decompressor.unconsumed_tail:
+            raise SparkRayApiError(
+                f"response body exceeded the local {limit}-byte ceiling; "
+                "refusing to buffer an unbounded response"
+            )
+        if out:
+            chunks.append(out)
+    if compressed_read == 0:
+        return b""
+    remaining = limit - decompressed_read
+    try:
+        tail = decompressor.flush(remaining + 1)
+    except zlib.error as error:
+        raise SparkRayApiError(f"failed to decode gzip response body: {error}") from error
+    if decompressed_read + len(tail) > limit:
+        raise SparkRayApiError(
+            f"response body exceeded the local {limit}-byte ceiling; "
+            "refusing to buffer an unbounded response"
+        )
+    if tail:
+        chunks.append(tail)
+    return b"".join(chunks)
+
+
+def _read_http_response_body(
+    response: http.client.HTTPResponse,
+    headers: Mapping[str, str],
+    *,
+    method: str,
+    limit: int = MAX_RESPONSE_BYTES,
+) -> bytes:
+    if method.upper() == "HEAD" or response.status in (204, 304):
+        response.read()
+        return b""
+    encoding = (_header(headers, "Content-Encoding") or "").strip().lower()
+    if encoding in {"gzip", "x-gzip"}:
+        return _read_gzip_capped(response, limit=limit)
+    return _read_capped(response, limit=limit)
+
+
+def _format_host_header(host: str, port: int, scheme: str) -> str:
+    formatted = f"[{host}]" if ":" in host else host
+    default_port = 443 if scheme == "https" else 80
+    return formatted if port == default_port else f"{formatted}:{port}"
+
+
+def _resolve_proxy(scheme: str, host: str, port: int) -> str | None:
+    """Resolve HTTP(S)_PROXY while honouring NO_PROXY and platform proxy settings."""
+    host_port = f"{host}:{port}"
+    env_proxies = urllib.request.getproxies_environment()
+    bypass_env = getattr(urllib.request, "proxy_bypass_environment", None)
+    if callable(bypass_env) and bypass_env(host_port, env_proxies):
+        return None
+    # Explicit empty env var disables proxy for that scheme (matches curl/requests/urllib).
+    for env_name in (f"{scheme}_proxy", f"{scheme.upper()}_PROXY"):
+        if env_name in os.environ and not os.environ[env_name].strip():
+            return None
+    proxy = env_proxies.get(scheme) or env_proxies.get("all")
+    if proxy:
+        return proxy
+    if any(key in env_proxies for key in ("http", "https", "all")):
+        return None
+    if urllib.request.proxy_bypass(host_port):
+        return None
+    sys_proxies = urllib.request.getproxies()
+    return sys_proxies.get(scheme)
+
+
+def _parse_proxy_url(proxy_url: str) -> tuple[str, str, int, str | None]:
+    raw = proxy_url.strip()
+    if "://" not in raw:
+        raw = f"http://{raw}"
+    parsed = urllib.parse.urlsplit(raw)
+    if not parsed.hostname:
+        raise SparkRayConnectionError(f"invalid proxy URL: {proxy_url!r}")
+    scheme = parsed.scheme.lower()
+    port = parsed.port or (443 if scheme == "https" else 80)
+    auth: str | None = None
+    if parsed.username is not None:
+        user = urllib.parse.unquote(parsed.username)
+        password = urllib.parse.unquote(parsed.password or "")
+        token = base64.b64encode(f"{user}:{password}".encode()).decode("ascii")
+        auth = f"Basic {token}"
+    return scheme, parsed.hostname, port, auth
+
+
+def _is_connection_usable(conn: http.client.HTTPConnection) -> bool:
+    """Return False when a pooled socket has already closed or has unexpected buffered bytes."""
+    sock = conn.sock
+    if sock is None:
+        return False
+    try:
+        if isinstance(sock, ssl.SSLSocket) and sock.pending() > 0:
+            return False
+        readable, _, errored = select.select([sock], [], [sock], 0.0)
+        if readable or errored:
+            return False
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+_IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "DELETE", "PUT", "OPTIONS"})
+_STALE_CONN_ERRORS = (
+    http.client.RemoteDisconnected,
+    http.client.BadStatusLine,
+    http.client.CannotSendRequest,
+    http.client.ResponseNotReady,
+    BrokenPipeError,
+    ConnectionResetError,
+)
+
+
+class _ConnectionPool:
+    """Thread-safe stdlib HTTP/1.1 persistent connection pool using ``http.client``.
+
+    Preserves HTTP_PROXY / HTTPS_PROXY / NO_PROXY (using ``set_tunnel`` for HTTPS through an HTTP
+    proxy), SSL verification via a shared SSLContext, gzip responses with a decompressed size cap,
+    streaming file uploads, and automatic 1x reconnect when a pooled keep-alive socket goes stale.
+    """
+
+    def __init__(
+        self,
+        *,
+        ssl_context: ssl.SSLContext | None = None,
+        max_idle_per_host: int = DEFAULT_POOL_MAX_IDLE_PER_HOST,
+        idle_timeout_seconds: float = DEFAULT_POOL_IDLE_TIMEOUT_SECONDS,
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._ssl_context = ssl_context or ssl.create_default_context()
+        self._max_idle_per_host = max(1, max_idle_per_host)
+        self._idle_timeout_seconds = max(1.0, idle_timeout_seconds)
+        self._monotonic = monotonic
+        self._lock = threading.Lock()
+        self._idle: dict[
+            tuple[str, str, int, str | None], deque[tuple[http.client.HTTPConnection, float]]
+        ] = {}
+        self._closed = False
+
+    def _new_connection(
+        self,
+        scheme: str,
+        host: str,
+        port: int,
+        proxy_url: str | None,
+        timeout: float,
+    ) -> http.client.HTTPConnection:
+        if proxy_url is not None:
+            proxy_scheme, proxy_host, proxy_port, proxy_auth = _parse_proxy_url(proxy_url)
+            if scheme == "https":
+                conn: http.client.HTTPConnection = http.client.HTTPSConnection(
+                    proxy_host,
+                    proxy_port,
+                    timeout=timeout,
+                    context=self._ssl_context,
+                )
+                tunnel_headers = {"Proxy-Authorization": proxy_auth} if proxy_auth else None
+                conn.set_tunnel(host, port, headers=tunnel_headers)
+                return conn
+            if proxy_scheme == "https":
+                return http.client.HTTPSConnection(
+                    proxy_host,
+                    proxy_port,
+                    timeout=timeout,
+                    context=self._ssl_context,
+                )
+            return http.client.HTTPConnection(proxy_host, proxy_port, timeout=timeout)
+        if scheme == "https":
+            return http.client.HTTPSConnection(
+                host, port, timeout=timeout, context=self._ssl_context
+            )
+        return http.client.HTTPConnection(host, port, timeout=timeout)
+
+    def _checkout(
+        self,
+        scheme: str,
+        host: str,
+        port: int,
+        proxy_url: str | None,
+        timeout: float,
+    ) -> tuple[http.client.HTTPConnection, bool]:
+        key = (scheme, host, port, proxy_url)
+        now = self._monotonic()
+        stale: list[http.client.HTTPConnection] = []
+        chosen: http.client.HTTPConnection | None = None
+        with self._lock:
+            bucket = self._idle.get(key)
+            if bucket:
+                while bucket:
+                    conn, stored_at = bucket.pop()
+                    if now - stored_at > self._idle_timeout_seconds or not _is_connection_usable(
+                        conn
+                    ):
+                        stale.append(conn)
+                        continue
+                    chosen = conn
+                    break
+                if not bucket:
+                    self._idle.pop(key, None)
+        for conn in stale:
+            self._close_quietly(conn)
+        if chosen is not None:
+            chosen.timeout = timeout
+            if chosen.sock is not None:
+                chosen.sock.settimeout(timeout)
+            return chosen, True
+        return self._new_connection(scheme, host, port, proxy_url, timeout), False
+
+    def _checkin(
+        self,
+        key: tuple[str, str, int, str | None],
+        conn: http.client.HTTPConnection,
+    ) -> None:
+        evicted: http.client.HTTPConnection | None = None
+        with self._lock:
+            if self._closed or conn.sock is None:
+                evicted = conn
+            else:
+                bucket = self._idle.setdefault(key, deque())
+                if len(bucket) >= self._max_idle_per_host:
+                    evicted, _ = bucket.popleft()
+                bucket.append((conn, self._monotonic()))
+        if evicted is not None:
+            self._close_quietly(evicted)
+
+    @staticmethod
+    def _close_quietly(conn: http.client.HTTPConnection) -> None:
+        with contextlib.suppress(OSError):
+            conn.close()
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            buckets = list(self._idle.values())
+            self._idle.clear()
+        for bucket in buckets:
+            for conn, _ in bucket:
+                self._close_quietly(conn)
+
+    def _send_and_read(
+        self,
+        conn: http.client.HTTPConnection,
+        *,
+        method: str,
+        target: str,
+        host_header: str,
+        headers: Mapping[str, str],
+        body: bytes | None,
+        body_stream: IO[bytes] | None,
+        content_length: int | None,
+        accept_gzip: bool,
+        use_proxy_form: bool,
+        proxy_auth: str | None,
+    ) -> tuple[int, dict[str, str], bytes, bool]:
+        has_host = _header(headers, "Host") is not None
+        skip_host = has_host or use_proxy_form
+        conn.putrequest(method, target, skip_host=skip_host, skip_accept_encoding=True)
+        if use_proxy_form and not has_host:
+            conn.putheader("Host", host_header)
+        for name, value in headers.items():
+            conn.putheader(name, value)
+        if body_stream is not None:
+            if _header(headers, "Content-Length") is None and content_length is not None:
+                conn.putheader("Content-Length", str(content_length))
+        elif body is not None:
+            if _header(headers, "Content-Length") is None:
+                conn.putheader("Content-Length", str(len(body)))
+        elif (
+            method.upper() in {"POST", "PUT", "PATCH"}
+            and _header(headers, "Content-Length") is None
+        ):
+            conn.putheader("Content-Length", "0")
+        if accept_gzip and _header(headers, "Accept-Encoding") is None:
+            conn.putheader("Accept-Encoding", "gzip")
+        if use_proxy_form and proxy_auth and _header(headers, "Proxy-Authorization") is None:
+            conn.putheader("Proxy-Authorization", proxy_auth)
+        conn.endheaders()
+
+        if body is not None:
+            conn.send(body)
+        elif body_stream is not None:
+            sent = 0
+            while True:
+                chunk = body_stream.read(_READ_CHUNK)
+                if not chunk:
+                    break
+                sent += len(chunk)
+                if content_length is not None and sent > content_length:
+                    raise SparkRayUploadError(
+                        f"file grew past the declared {content_length} bytes while uploading"
+                    )
+                conn.send(chunk)
+            if content_length is not None and sent != content_length:
+                raise SparkRayUploadError(
+                    f"file shrank from {content_length} to {sent} bytes while uploading"
+                )
+
+        response = conn.getresponse()
+        try:
+            response_headers = dict(response.headers.items())
+            raw = _read_http_response_body(
+                response, response_headers, method=method, limit=MAX_RESPONSE_BYTES
+            )
+            reusable = (not response.will_close) and (conn.sock is not None) and response.isclosed()
+            return response.status, response_headers, raw, reusable
+        finally:
+            response.close()
+
+    def request(
+        self,
+        method: str,
+        url: str,
+        headers: Mapping[str, str],
+        body: bytes | None,
+        timeout: float,
+        *,
+        body_stream: IO[bytes] | None = None,
+        content_length: int | None = None,
+        accept_gzip: bool = False,
+        idempotent: bool | None = None,
+    ) -> TransportResult:
+        parsed = urllib.parse.urlsplit(url)
+        scheme = parsed.scheme.lower()
+        if scheme not in {"http", "https"} or not parsed.hostname:
+            raise ValueError(f"unsupported URL: {url!r}")
+        host = parsed.hostname
+        port = parsed.port or (443 if scheme == "https" else 80)
+        host_header = _format_host_header(host, port, scheme)
+        path_and_query = parsed.path or "/"
+        if parsed.query:
+            path_and_query = f"{path_and_query}?{parsed.query}"
+
+        proxy_url = _resolve_proxy(scheme, host, port)
+        use_proxy_form = proxy_url is not None and scheme == "http"
+        proxy_auth: str | None = None
+        if use_proxy_form and proxy_url is not None:
+            _, _, _, proxy_auth = _parse_proxy_url(proxy_url)
+            target = f"http://{host_header}{path_and_query}"
+        else:
+            target = path_and_query
+
+        can_retry_stale = (
+            idempotent
+            if idempotent is not None
+            else (
+                method.upper() in _IDEMPOTENT_METHODS
+                or _header(headers, "Idempotency-Key") is not None
+            )
+        )
+        key = (scheme, host, port, proxy_url)
+        stream_start: int | None = None
+        if body_stream is not None and body_stream.seekable():
+            stream_start = body_stream.tell()
+
+        for attempt in range(2):
+            if attempt == 0:
+                conn, reused = self._checkout(scheme, host, port, proxy_url, timeout)
+            else:
+                conn, reused = self._new_connection(scheme, host, port, proxy_url, timeout), False
+            try:
+                status, response_headers, raw, reusable = self._send_and_read(
+                    conn,
+                    method=method,
+                    target=target,
+                    host_header=host_header,
+                    headers=headers,
+                    body=body,
+                    body_stream=body_stream,
+                    content_length=content_length,
+                    accept_gzip=accept_gzip,
+                    use_proxy_form=use_proxy_form,
+                    proxy_auth=proxy_auth,
+                )
+            except _STALE_CONN_ERRORS:
+                self._close_quietly(conn)
+                if reused and attempt == 0 and can_retry_stale:
+                    if body_stream is not None:
+                        if stream_start is None:
+                            raise
+                        body_stream.seek(stream_start)
+                    continue
+                raise
+            except BaseException:
+                self._close_quietly(conn)
+                raise
+
+            if reusable:
+                self._checkin(key, conn)
+            else:
+                self._close_quietly(conn)
+            return status, response_headers, raw
+        raise AssertionError("connection pool loop exited unexpectedly")
+
+    def open_stream(
+        self,
+        method: str,
+        url: str,
+        headers: Mapping[str, str],
+        body: bytes | None,
+        timeout: float,
+    ) -> StreamTransportResult:
+        """Open a streaming HTTP response respecting proxy and SSL settings."""
+        parsed = urllib.parse.urlsplit(url)
+        scheme = parsed.scheme.lower()
+        if scheme not in {"http", "https"} or not parsed.hostname:
+            raise ValueError(f"unsupported URL: {url!r}")
+        host = parsed.hostname
+        port = parsed.port or (443 if scheme == "https" else 80)
+        host_header = _format_host_header(host, port, scheme)
+        path_and_query = parsed.path or "/"
+        if parsed.query:
+            path_and_query = f"{path_and_query}?{parsed.query}"
+        proxy_url = _resolve_proxy(scheme, host, port)
+        use_proxy_form = proxy_url is not None and scheme == "http"
+        proxy_auth: str | None = None
+        if use_proxy_form and proxy_url is not None:
+            _, _, _, proxy_auth = _parse_proxy_url(proxy_url)
+            target = f"http://{host_header}{path_and_query}"
+        else:
+            target = path_and_query
+
+        conn = self._new_connection(scheme, host, port, proxy_url, timeout)
+        try:
+            has_host = _header(headers, "Host") is not None
+            skip_host = has_host or use_proxy_form
+            conn.putrequest(method, target, skip_host=skip_host, skip_accept_encoding=True)
+            if use_proxy_form and not has_host:
+                conn.putheader("Host", host_header)
+            for name, value in headers.items():
+                conn.putheader(name, value)
+            if body is not None and _header(headers, "Content-Length") is None:
+                conn.putheader("Content-Length", str(len(body)))
+            if use_proxy_form and proxy_auth and _header(headers, "Proxy-Authorization") is None:
+                conn.putheader("Proxy-Authorization", proxy_auth)
+            conn.endheaders()
+            if body is not None:
+                conn.send(body)
+            response = conn.getresponse()
+        except BaseException:
+            self._close_quietly(conn)
+            raise
+
+        response_headers = dict(response.headers.items())
+
+        def lines() -> Iterator[bytes]:
+            try:
+                while True:
+                    line = response.readline(MAX_RESPONSE_BYTES + 1)
+                    if not line:
+                        return
+                    yield line
+            finally:
+                response.close()
+                self._close_quietly(conn)
+
+        return response.status, response_headers, lines()
+
+    def download_to(self, url: str, output: IO[bytes], timeout: float) -> None:
+        """Stream a media download to ``output`` without buffering in RAM or adding API auth."""
+        current_url = url
+        for _ in range(6):
+            parsed = urllib.parse.urlsplit(current_url)
+            scheme = parsed.scheme.lower()
+            if scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+                raise ValueError("expected an HTTPS download URL")
+            host = parsed.hostname
+            port = parsed.port or 443
+            path_and_query = parsed.path or "/"
+            if parsed.query:
+                path_and_query = f"{path_and_query}?{parsed.query}"
+            proxy_url = _resolve_proxy(scheme, host, port)
+            key = (scheme, host, port, proxy_url)
+            conn, reused = self._checkout(scheme, host, port, proxy_url, timeout)
+            try:
+                conn.putrequest("GET", path_and_query, skip_accept_encoding=True)
+                conn.putheader("User-Agent", _user_agent())
+                conn.endheaders()
+                response = conn.getresponse()
+            except _STALE_CONN_ERRORS:
+                self._close_quietly(conn)
+                if reused:
+                    conn = self._new_connection(scheme, host, port, proxy_url, timeout)
+                    try:
+                        conn.putrequest("GET", path_and_query, skip_accept_encoding=True)
+                        conn.putheader("User-Agent", _user_agent())
+                        conn.endheaders()
+                        response = conn.getresponse()
+                    except BaseException:
+                        self._close_quietly(conn)
+                        raise
+                else:
+                    raise
+            except BaseException:
+                self._close_quietly(conn)
+                raise
+
+            try:
+                if response.status in (301, 302, 303, 307, 308):
+                    location = _header(dict(response.headers.items()), "Location")
+                    response.read()
+                    reusable = not response.will_close and conn.sock is not None
+                    response.close()
+                    if reusable:
+                        self._checkin(key, conn)
+                    else:
+                        self._close_quietly(conn)
+                    if not location:
+                        raise OSError(
+                            f"download redirect without Location (HTTP {response.status})"
+                        )
+                    current_url = urllib.parse.urljoin(current_url, location)
+                    continue
+                if not 200 <= response.status < 300:
+                    status = response.status
+                    response.close()
+                    self._close_quietly(conn)
+                    raise OSError(f"download failed (HTTP {status})")
+                shutil.copyfileobj(response, output, _READ_CHUNK)
+                reusable = (
+                    (not response.will_close) and (conn.sock is not None) and response.isclosed()
+                )
+            except BaseException:
+                response.close()
+                self._close_quietly(conn)
+                raise
+            response.close()
+            if reusable:
+                self._checkin(key, conn)
+            else:
+                self._close_quietly(conn)
+            return
+        raise OSError("download exceeded redirect limit")
+
+
 def _urllib_transport(
     method: str,
     url: str,
@@ -781,6 +1359,10 @@ def _urllib_stream_transport(
             response.close()
 
     return response.status, dict(response.headers.items()), lines()
+
+
+_DEFAULT_URLLIB_TRANSPORT = _urllib_transport
+_DEFAULT_URLLIB_STREAM_TRANSPORT = _urllib_stream_transport
 
 
 def is_terminal(task: Mapping[str, Any]) -> bool:
@@ -855,15 +1437,95 @@ def _user_agent() -> str:
     return f"sparkray-python/{__version__}"
 
 
-def _parse_retry_after(value: str | None) -> float | None:
-    """Seconds from a Retry-After header, or None when it is absent or unusable."""
+def _parse_retry_after(
+    value: str | None, *, now: Callable[[], float] | None = None
+) -> float | None:
+    """Seconds from a Retry-After header (delta-seconds or RFC 9110 HTTP-date), or None."""
     if value is None:
         return None
+    trimmed = value.strip()
+    if not trimmed:
+        return None
+    if re.fullmatch(r"\d+(?:\.\d+)?", trimmed):
+        whole = trimmed.split(".", 1)[0].lstrip("0") or "0"
+        if len(whole) > 9:
+            return _MAX_PARSED_RETRY_AFTER_SECONDS
+        return min(_MAX_PARSED_RETRY_AFTER_SECONDS, max(0.0, float(trimmed)))
     try:
-        seconds = float(value)
+        seconds = float(trimmed)
+    except ValueError:
+        pass
+    else:
+        if not math.isfinite(seconds):
+            return None
+        return min(_MAX_PARSED_RETRY_AFTER_SECONDS, max(0.0, seconds))
+    try:
+        dt = parsedate_to_datetime(trimmed)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    current = time.time() if now is None else now()
+    return min(_MAX_PARSED_RETRY_AFTER_SECONDS, max(0.0, dt.timestamp() - current))
+
+
+def _parse_poll_after_ms(value: str | None) -> float | None:
+    """Parse ``X-SparkRay-Poll-After-Ms`` into clamped seconds, or None when absent/invalid."""
+    if value is None:
+        return None
+    trimmed = value.strip()
+    if not trimmed:
+        return None
+    if re.fullmatch(r"\d+(?:\.\d+)?", trimmed):
+        whole = trimmed.split(".", 1)[0].lstrip("0") or "0"
+        if len(whole) > 9:
+            return POLL_HINT_MAX_SECONDS
+    try:
+        ms = float(trimmed)
     except ValueError:
         return None
-    return max(0.0, seconds) if seconds == seconds else None
+    if not math.isfinite(ms) or ms <= 0:
+        return None
+    if ms >= POLL_HINT_MAX_SECONDS * 1000.0:
+        return POLL_HINT_MAX_SECONDS
+    return max(POLL_HINT_MIN_SECONDS, ms / 1000.0)
+
+
+def _validate_poll_intervals(
+    interval: float | None, max_interval: float | None
+) -> tuple[float, float, bool, bool]:
+    """Validate optional custom poll intervals and return (initial, ceiling, custom flags)."""
+    if interval is not None and (
+        isinstance(interval, bool)
+        or not isinstance(interval, int | float)
+        or not math.isfinite(interval)
+        or interval <= 0
+    ):
+        raise ValueError("interval must be a positive finite number of seconds")
+    if max_interval is not None and (
+        isinstance(max_interval, bool)
+        or not isinstance(max_interval, int | float)
+        or not math.isfinite(max_interval)
+        or max_interval <= 0
+    ):
+        raise ValueError("max_interval must be a positive finite number of seconds")
+    if interval is not None and max_interval is not None and max_interval < interval:
+        raise ValueError("max_interval must be at least interval")
+    custom_interval = interval is not None
+    custom_max = max_interval is not None
+    effective_max = (
+        float(max_interval)
+        if max_interval is not None
+        else max(POLL_MAX_SECONDS, float(interval) if interval is not None else POLL_MAX_SECONDS)
+    )
+    initial = (
+        float(interval)
+        if interval is not None
+        else min(POLL_INITIAL_SECONDS, effective_max)
+    )
+    return initial, effective_max, custom_interval, custom_max
 
 
 def _parse_time(value: object) -> float | None:
@@ -1468,8 +2130,14 @@ class AsyncSparkRayStream:
     Each read runs in a worker thread, so the event loop never blocks on the socket.
     """
 
-    def __init__(self, stream: SparkRayStream) -> None:
+    def __init__(
+        self,
+        stream: SparkRayStream,
+        *,
+        _run: Callable[..., Any] | None = None,
+    ) -> None:
         self._stream = stream
+        self._run = _run or asyncio.to_thread
 
     @property
     def task_id(self) -> str | None:
@@ -1497,7 +2165,7 @@ class AsyncSparkRayStream:
             raise StopAsyncIteration from None
 
     async def __anext__(self) -> dict[str, Any]:
-        return await asyncio.to_thread(self._next)
+        return await self._run(self._next)
 
     async def read_text(self) -> str:
         """Consume the rest of the stream and return the whole text."""
@@ -1506,7 +2174,7 @@ class AsyncSparkRayStream:
         return self.text
 
     async def aclose(self) -> None:
-        await asyncio.to_thread(self._stream.close)
+        await self._run(self._stream.close)
 
     async def __aenter__(self) -> AsyncSparkRayStream:
         return self
@@ -1570,9 +2238,21 @@ class _Core:
     def _jitter(self, seconds: float) -> float:
         return seconds * (0.8 + self.random_value() * 0.4)
 
+    def _hint_jitter(self, seconds: float) -> float:
+        return seconds * (0.9 + self.random_value() * 0.2)
+
+    def _retry_after_delay(self, retry_after: float) -> float:
+        """Apply positive jitter (+0..20%) so a fleet does not stampede when Retry-After ends."""
+        if retry_after <= 0:
+            return 0.0
+        clamped = min(retry_after, _MAX_PARSED_RETRY_AFTER_SECONDS)
+        return clamped * (1.0 + self.random_value() * 0.2)
+
     def _retry_delay(self, attempt: int, retry_after: float | None = None) -> float:
         exponential = min(RETRY_BASE_SECONDS * (2**attempt), RETRY_CAP_SECONDS)
-        return max(self._jitter(exponential), retry_after or 0.0)
+        if retry_after is not None:
+            return max(self._jitter(exponential), self._retry_after_delay(retry_after))
+        return self._jitter(exponential)
 
     def _record_deadline(self, task: Mapping[str, Any], read_at: float) -> float:
         """Monotonic deadline for a wait: the task's deadlineAt plus the grace period."""
@@ -1589,13 +2269,23 @@ class _Core:
         return read_at + max(budget, WAIT_GRACE_SECONDS)
 
     def _wait_steps(
-        self, task_id: str, timeout_seconds: float | None, raise_on_failure: bool
+        self,
+        task_id: str,
+        timeout_seconds: float | None,
+        raise_on_failure: bool,
+        *,
+        interval: float | None = None,
+        max_interval: float | None = None,
     ) -> Steps:
+        initial_interval, effective_max, custom_interval, custom_max = _validate_poll_intervals(
+            interval, max_interval
+        )
         start = self.monotonic()
         budget = timeout_seconds if timeout_seconds is not None else self.wait_timeout_seconds
         deadline: float | None = None if budget is None else start + budget
-        interval = POLL_INITIAL_SECONDS
+        current_interval = initial_interval
         last: dict[str, Any] | None = None
+        consecutive_errors = 0
         while True:
             effective = deadline if deadline is not None else start + WAIT_TIMEOUT_SECONDS
             remaining = effective - self.monotonic()
@@ -1603,16 +2293,50 @@ class _Core:
             # task, rather than a request timeout that does not.
             if remaining < 1.0:
                 break
+            poll_hint: float | None = None
             try:
-                task: dict[str, Any] = yield (
-                    "get", task_id, min(self.request_timeout_seconds, remaining)
+                # Single non-retried poll: the wait loop itself owns backoff and Retry-After.
+                task, poll_hint = yield (
+                    "poll", task_id, min(self.request_timeout_seconds, remaining)
                 )
             except Exception as error:
                 # One failed poll is not the end of the wait: transient errors (network, 429, 5xx)
                 # are retried inside the same deadline. Anything else is the caller's to see.
                 if not _is_transient(error):
                     raise
+                consecutive_errors += 1
+                effective = deadline if deadline is not None else start + WAIT_TIMEOUT_SECONDS
+                remaining_after = max(0.0, effective - self.monotonic())
+                retry_after = getattr(error, "retry_after_seconds", None)
+                error_base = min(
+                    POLL_ERROR_CAP_SECONDS,
+                    POLL_ERROR_BASE_SECONDS * (2 ** (consecutive_errors - 1)),
+                )
+                error_delay = self._jitter(error_base)
+                poll_delay = self._jitter(min(current_interval, effective_max))
+                if retry_after is not None:
+                    # Never violate Retry-After; if it cannot fit before the deadline, stop waiting.
+                    if retry_after > remaining_after - 1.0:
+                        break
+                    retry_wait = min(
+                        self._retry_after_delay(retry_after),
+                        max(retry_after, remaining_after - 1.0),
+                    )
+                    if consecutive_errors >= 2:
+                        pause = max(retry_wait, error_delay)
+                    elif retry_after > 0:
+                        pause = retry_wait
+                    else:
+                        pause = max(poll_delay, error_delay)
+                else:
+                    pause = max(poll_delay, error_delay)
+                delay = min(pause, remaining_after)
+                if delay > 0:
+                    yield ("sleep", delay)
+                current_interval = min(current_interval * 1.5, effective_max)
+                continue
             else:
+                consecutive_errors = 0
                 last = task
                 if deadline is None:
                     deadline = self._record_deadline(task, self.monotonic())
@@ -1624,10 +2348,15 @@ class _Core:
                 if state not in TERMINAL_STATES and state not in ACTIVE_STATES:
                     raise SparkRayApiError(f"unknown task state: {state!r}", status=200)
             effective = deadline if deadline is not None else start + WAIT_TIMEOUT_SECONDS
-            delay = min(self._jitter(interval), max(0.0, effective - self.monotonic()))
+            remaining_after = max(0.0, effective - self.monotonic())
+            if poll_hint is not None and not custom_interval and not custom_max:
+                raw_delay = self._hint_jitter(poll_hint)
+            else:
+                raw_delay = self._jitter(min(current_interval, effective_max))
+            delay = min(raw_delay, remaining_after)
             if delay > 0:
                 yield ("sleep", delay)
-            interval = min(interval * 1.5, POLL_MAX_SECONDS)
+            current_interval = min(current_interval * 1.5, effective_max)
         raise SparkRayWaitTimeoutError(
             f"task {task_id} is not finished yet; it keeps running and is billed normally. "
             f"Resume with wait_for_terminal({task_id!r}); do not resubmit",
@@ -1707,7 +2436,7 @@ def _batch_guard(quotes: list[dict[str, Any]], ceiling: Decimal) -> list[QuoteCh
 
 def _download_file(
     ticket: Mapping[str, Any], task_id: str, directory: Path, index: int, timeout: float,
-    transport: Transport,
+    transport: Transport, pool: _ConnectionPool | None = None,
 ) -> Path:
     url = str(ticket.get("url", ""))
     parsed = urllib.parse.urlsplit(url)
@@ -1719,8 +2448,10 @@ def _download_file(
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
         with os.fdopen(fd, "wb") as output:
-            if transport is _urllib_transport:
+            if pool is not None and transport == pool.request:
                 # Stream media separately from the capped JSON transport. No API headers.
+                pool.download_to(url, output, timeout)
+            elif transport is _urllib_transport:
                 with urllib.request.urlopen(url, timeout=timeout) as response:
                     shutil.copyfileobj(response, output)
             else:
@@ -1970,8 +2701,14 @@ class SparkRayAssets:
 class AsyncSparkRayAssets:
     """The async counterpart of SparkRayAssets (``async_client.assets``)."""
 
-    def __init__(self, assets: SparkRayAssets) -> None:
+    def __init__(
+        self,
+        assets: SparkRayAssets,
+        *,
+        _run: Callable[..., Any] | None = None,
+    ) -> None:
         self._assets = assets
+        self._run = _run or asyncio.to_thread
 
     async def create(
         self,
@@ -1983,7 +2720,7 @@ class AsyncSparkRayAssets:
         name: str | None = None,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        return await asyncio.to_thread(
+        return await self._run(
             self._assets.create,
             source=source, task_id=task_id, key=key, file_id=file_id, name=name,
             idempotency_key=idempotency_key,
@@ -2000,7 +2737,7 @@ class AsyncSparkRayAssets:
         tag: str | Sequence[str] | None = None,
         sort: str | None = None,
     ) -> dict[str, Any]:
-        return await asyncio.to_thread(
+        return await self._run(
             self._assets.list,
             kind=kind, source=source, q=q, favorite=favorite, model=model, tag=tag, sort=sort,
         )
@@ -2020,10 +2757,10 @@ class AsyncSparkRayAssets:
         iterator = self._assets.iter_all(
             kind=kind, source=source, q=q, favorite=favorite, model=model, tag=tag, sort=sort,
         )
-        return _async_iter(iterator)
+        return _async_iter(iterator, run=self._run)
 
     async def get(self, asset_id: str) -> dict[str, Any]:
-        return await asyncio.to_thread(self._assets.get, asset_id)
+        return await self._run(self._assets.get, asset_id)
 
     async def update(
         self,
@@ -2033,17 +2770,17 @@ class AsyncSparkRayAssets:
         favorite: bool | None = None,
         tags: Sequence[str] | None = None,
     ) -> dict[str, Any]:
-        return await asyncio.to_thread(
+        return await self._run(
             self._assets.update, asset_id, name=name, favorite=favorite, tags=tags
         )
 
     async def delete(self, asset_id: str) -> dict[str, Any]:
-        return await asyncio.to_thread(self._assets.delete, asset_id)
+        return await self._run(self._assets.delete, asset_id)
 
     async def upload_file(
         self, path: str, *, name: str | None = None, content_type: str | None = None
     ) -> dict[str, Any]:
-        return await asyncio.to_thread(
+        return await self._run(
             self._assets.upload_file, path, name=name, content_type=content_type
         )
 
@@ -2051,10 +2788,15 @@ class AsyncSparkRayAssets:
 _EXHAUSTED = object()
 
 
-async def _async_iter(iterator: Iterator[dict[str, Any]]) -> AsyncIterator[dict[str, Any]]:
+async def _async_iter(
+    iterator: Iterator[dict[str, Any]],
+    *,
+    run: Callable[..., Any] | None = None,
+) -> AsyncIterator[dict[str, Any]]:
     """Drive a blocking iterator from a worker thread, one item at a time."""
+    runner = run or asyncio.to_thread
     while True:
-        item = await asyncio.to_thread(next, iterator, _EXHAUSTED)
+        item = await runner(next, iterator, _EXHAUSTED)
         if item is _EXHAUSTED:
             return
         yield item  # type: ignore[misc]
@@ -2081,6 +2823,7 @@ class SparkRayClient(_Core):
         base_url: str = API_BASE_URL,
         transport: Transport | None = None,
         stream_transport: StreamTransport | None = None,
+        ssl_context: ssl.SSLContext | None = None,
         sleep: Callable[[float], None] = time.sleep,
         monotonic: Callable[[], float] = time.monotonic,
         wall_time: Callable[[], float] = time.time,
@@ -2100,9 +2843,29 @@ class SparkRayClient(_Core):
             raise ValueError("max_retries must be a non-negative integer")
         self.base_url = _normalise_base_url(base_url)
         # Looked up at call time rather than bound as a default, so the module-level transports
-        # can be replaced in tests.
-        self.transport = transport or _urllib_transport
-        self.stream_transport = stream_transport or _urllib_stream_transport
+        # can be replaced in tests (e.g. mock.patch.object(_client, "_urllib_transport", ...)).
+        use_pool = transport is None and _urllib_transport is _DEFAULT_URLLIB_TRANSPORT
+        if use_pool:
+            self._pool: _ConnectionPool | None = _ConnectionPool(
+                ssl_context=ssl_context, monotonic=monotonic
+            )
+            self.transport: Transport = self._pool.request
+            self._pool_finalizer: weakref.finalize[Any, Any] | None = weakref.finalize(
+                self, self._pool.close
+            )
+        else:
+            self._pool = None
+            self.transport = transport or _urllib_transport
+            self._pool_finalizer = None
+
+        if (
+            stream_transport is None
+            and _urllib_stream_transport is _DEFAULT_URLLIB_STREAM_TRANSPORT
+            and self._pool is not None
+        ):
+            self.stream_transport: StreamTransport = self._pool.open_stream
+        else:
+            self.stream_transport = stream_transport or _urllib_stream_transport
         self.sleep = sleep
         self.monotonic = monotonic
         self.wall_time = wall_time
@@ -2114,6 +2877,22 @@ class SparkRayClient(_Core):
         self.wait_timeout_seconds = wait_timeout_seconds
         self.max_retries = max_retries
         self.assets = SparkRayAssets(self)
+
+    def close(self) -> None:
+        """Close any idle sockets held by this client's connection pool."""
+        if self._pool is not None:
+            self._pool.close()
+
+    def __enter__(self) -> SparkRayClient:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self.close()
 
     # ── Models ────────────────────────────────────────────────────────────
 
@@ -2235,6 +3014,19 @@ class SparkRayClient(_Core):
         )
         return _normalize_task(record)
 
+    def _poll_task(
+        self, task_id: str, *, timeout_seconds: float | None = None
+    ) -> tuple[dict[str, Any], float | None]:
+        """Single non-retried poll used by ``wait_for_terminal``, returning ``(task, hint_s)``."""
+        record, headers = self._request_with_headers(
+            "GET",
+            _task_path(task_id),
+            timeout_seconds=timeout_seconds,
+            retryable=False,
+            capability="read_tasks",
+        )
+        return _normalize_task(record), _parse_poll_after_ms(_header(headers, POLL_HINT_HEADER))
+
     def list_tasks(
         self,
         *,
@@ -2349,17 +3141,31 @@ class SparkRayClient(_Core):
         *,
         timeout_seconds: float | None = None,
         raise_on_failure: bool = False,
+        interval: float | None = None,
+        max_interval: float | None = None,
     ) -> dict[str, Any]:
         """Poll until the task is terminal and return the record.
 
-        Polls every 2 s, backing off to 5 s. Transient poll errors are retried within the same
-        deadline. The default deadline is the task's ``deadlineAt`` plus 60 s (or the client's
-        ``wait_timeout_seconds``); on timeout SparkRayWaitTimeoutError carries ``task_id`` and the
-        task keeps running. ``raise_on_failure`` raises SparkRayTaskFailedError for ``failed``,
-        ``expired`` and ``canceled`` instead of returning them.
+        Polls starting at 2 s (2 s -> 3 s -> 4.5 s in the first 15 s), progressively backing off
+        to 20 s with jitter, and honours ``Retry-After`` and ``X-SparkRay-Poll-After-Ms`` headers.
+        Pass ``interval`` / ``max_interval`` to override the default polling cadence. Transient
+        poll errors are retried within the same deadline without nested inner retries. The default
+        deadline is the task's ``deadlineAt`` plus 60 s (or the client's ``wait_timeout_seconds``);
+        on timeout SparkRayWaitTimeoutError carries ``task_id`` and the task keeps running.
+        ``raise_on_failure`` raises SparkRayTaskFailedError for ``failed``, ``expired`` and
+        ``canceled`` instead of returning them.
         """
         task_id = _require_identifier(task_id, "task_id")
-        return _drive(self._wait_steps(task_id, timeout_seconds, raise_on_failure), self._perform)
+        return _drive(
+            self._wait_steps(
+                task_id,
+                timeout_seconds,
+                raise_on_failure,
+                interval=interval,
+                max_interval=max_interval,
+            ),
+            self._perform,
+        )
 
     def run(
         self,
@@ -2408,13 +3214,31 @@ class SparkRayClient(_Core):
             )
             return self.wait_for_terminal(task["taskId"], raise_on_failure=True)
 
-        results: list[dict[str, Any]] = []
+        results: list[dict[str, Any] | None] = [None] * len(snapshot)
         with ThreadPoolExecutor(max_workers=concurrency) as pool:
             checks = _batch_guard(list(pool.map(quote, snapshot)), ceiling)
-            for start in range(0, len(snapshot), concurrency):
-                indices = range(start, min(start + concurrency, len(snapshot)))
-                results.extend(pool.map(run_row, indices))
-        return results
+            pending: dict[Future[dict[str, Any]], int] = {}
+            next_index = 0
+            first_error: tuple[int, BaseException] | None = None
+            while next_index < len(snapshot) and len(pending) < concurrency:
+                pending[pool.submit(run_row, next_index)] = next_index
+                next_index += 1
+            while pending:
+                done, _ = wait_futures(pending.keys(), return_when=FIRST_COMPLETED)
+                for future in done:
+                    idx = pending.pop(future)
+                    try:
+                        results[idx] = future.result()
+                    except BaseException as error:
+                        if first_error is None or idx < first_error[0]:
+                            first_error = (idx, error)
+                        continue
+                    if first_error is None and next_index < len(snapshot):
+                        pending[pool.submit(run_row, next_index)] = next_index
+                        next_index += 1
+            if first_error is not None:
+                raise first_error[1]
+        return [item for item in results if item is not None]
 
     def download_outputs(
         self, task: Mapping[str, Any], directory: str | os.PathLike[str],
@@ -2434,7 +3258,7 @@ class SparkRayClient(_Core):
                 )
                 paths.append(_download_file(
                     ticket, task["taskId"], folder, index,
-                    self.upload_timeout_seconds, self.transport,
+                    self.upload_timeout_seconds, self.transport, self._pool,
                 ))
         except BaseException:
             for path in paths:
@@ -2455,6 +3279,8 @@ class SparkRayClient(_Core):
 
     def _perform(self, action: Action) -> Any:
         kind = action[0]
+        if kind == "poll":
+            return self._poll_task(action[1], timeout_seconds=action[2])
         if kind == "get":
             return self.get_task(action[1], timeout_seconds=action[2])
         if kind == "sleep":
@@ -2494,7 +3320,7 @@ class SparkRayClient(_Core):
                 f"the stream did not start within {self.stream_timeout_seconds}s; it is not "
                 "retried automatically"
             ) from error
-        except OSError as error:
+        except (OSError, http.client.HTTPException) as error:
             raise SparkRayConnectionError(f"network request failed: {error}") from error
         content_type = (_header(response_headers, "Content-Type") or "").lower()
         if 200 <= status < 300 and "text/event-stream" in content_type:
@@ -2635,10 +3461,38 @@ class SparkRayClient(_Core):
         raise AssertionError("upload loop exited unexpectedly")
 
     def upload_file(self, path: str, *, content_type: str | None = None) -> dict[str, Any]:
-        """Upload a local file. The content type is inferred from its name."""
+        """Upload a local file, streaming bytes from disk when using the built-in transport.
+
+        The content type is inferred from the file name when omitted.
+        """
         resolved = content_type or content_type_for_path(path)
-        if os.path.getsize(path) < 1:
+        byte_count = os.path.getsize(path)
+        if byte_count < 1:
             raise ValueError(f"{path!r} is empty")
+        if self._pool is not None and self.transport == self._pool.request:
+            for attempt in range(2):
+                ticket = self.create_upload_url(content_type=resolved, byte_count=byte_count)
+                max_bytes = ticket.get("maxBytes")
+                if isinstance(max_bytes, int) and byte_count > max_bytes:
+                    raise SparkRayUploadError(
+                        f"file of {byte_count} bytes exceeds the ticket limit of {max_bytes} bytes",
+                        status=413,
+                    )
+                try:
+                    with open(path, "rb") as handle:
+                        self._put_stream(
+                            str(ticket["uploadUrl"]),
+                            dict(ticket.get("headers") or {}),
+                            handle,
+                            byte_count,
+                            method=str(ticket.get("method") or "PUT"),
+                        )
+                except (SparkRayTimeoutError, SparkRayConnectionError):
+                    if attempt == 0:
+                        continue
+                    raise
+                return self.commit_file(str(ticket["fileId"]))
+            raise AssertionError("upload loop exited unexpectedly")
         with open(path, "rb") as handle:
             data = handle.read()
         return self.upload_bytes(data, content_type=resolved)
@@ -2704,12 +3558,61 @@ class SparkRayClient(_Core):
         """Send the bytes to object storage. Not a SparkRay call: no Authorization header, no
         JSON. One attempt, on the upload timeout."""
         try:
-            status, _, _ = self.transport(method, url, headers, data, self.upload_timeout_seconds)
+            if self._pool is not None and self.transport == self._pool.request:
+                status, _, _ = self._pool.request(
+                    method,
+                    url,
+                    headers,
+                    data,
+                    self.upload_timeout_seconds,
+                    accept_gzip=False,
+                    idempotent=True,
+                )
+            else:
+                status, _, _ = self.transport(
+                    method, url, headers, data, self.upload_timeout_seconds
+                )
         except TimeoutError as error:
             raise SparkRayTimeoutError(
                 f"upload exceeded the local {self.upload_timeout_seconds}s timeout"
             ) from error
-        except OSError as error:
+        except (OSError, http.client.HTTPException) as error:
+            raise SparkRayConnectionError(f"presigned upload failed: {error}") from error
+        if not 200 <= status < 300:
+            raise SparkRayUploadError(
+                f"presigned upload failed with HTTP {status}; the ticket headers must be sent "
+                "unchanged and the body must be exactly the declared number of bytes",
+                status=status,
+            )
+
+    def _put_stream(
+        self,
+        url: str,
+        headers: Mapping[str, str],
+        stream: IO[bytes],
+        byte_count: int,
+        *,
+        method: str = "PUT",
+    ) -> None:
+        """Stream file bytes directly to object storage without buffering the file in RAM."""
+        assert self._pool is not None
+        try:
+            status, _, _ = self._pool.request(
+                method,
+                url,
+                headers,
+                None,
+                self.upload_timeout_seconds,
+                body_stream=stream,
+                content_length=byte_count,
+                accept_gzip=False,
+                idempotent=True,
+            )
+        except TimeoutError as error:
+            raise SparkRayTimeoutError(
+                f"upload exceeded the local {self.upload_timeout_seconds}s timeout"
+            ) from error
+        except (OSError, http.client.HTTPException) as error:
             raise SparkRayConnectionError(f"presigned upload failed: {error}") from error
         if not 200 <= status < 300:
             raise SparkRayUploadError(
@@ -2760,7 +3663,9 @@ class SparkRayClient(_Core):
             code=code,
             error_type=error_type if isinstance(error_type, str) else None,
             request_id=_request_id(headers, body_request_id),
-            retry_after_seconds=_parse_retry_after(_header(headers, "Retry-After")),
+            retry_after_seconds=_parse_retry_after(
+                _header(headers, "Retry-After"), now=self.wall_time
+            ),
             reason=reason,
             param=param if isinstance(param, str) else None,
             capability=capability,
@@ -2779,6 +3684,30 @@ class SparkRayClient(_Core):
         capability: str | None = None,
         pricing: bool = False,
     ) -> Any:
+        data, _ = self._request_with_headers(
+            method,
+            path,
+            body=body,
+            headers=headers,
+            timeout_seconds=timeout_seconds,
+            retryable=retryable,
+            capability=capability,
+            pricing=pricing,
+        )
+        return data
+
+    def _request_with_headers(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: Mapping[str, Any] | None = None,
+        headers: Mapping[str, str] | None = None,
+        timeout_seconds: float | None = None,
+        retryable: bool = True,
+        capability: str | None = None,
+        pricing: bool = False,
+    ) -> tuple[Any, Mapping[str, str]]:
         """Send one logical request, retrying transient failures within one timeout budget.
 
         ``/v1/...`` paths answer bare JSON; ``/api/v1/...`` paths answer an envelope whose
@@ -2796,6 +3725,11 @@ class SparkRayClient(_Core):
         request_deadline = self.monotonic() + timeout
         enveloped = path.startswith(f"{JOBS_PREFIX}/")
         url = f"{self.base_url}{path}"
+        is_idempotent = (
+            retryable
+            or method.upper() in _IDEMPOTENT_METHODS
+            or _header(request_headers, "Idempotency-Key") is not None
+        )
         attempt = 0
         while True:
             remaining = request_deadline - self.monotonic()
@@ -2803,13 +3737,24 @@ class SparkRayClient(_Core):
                 raise SparkRayTimeoutError(f"request exceeded the local {timeout}s timeout")
             failure: SparkRayError
             try:
-                status, response_headers, raw = self.transport(
-                    method, url, request_headers, encoded_body, remaining
-                )
+                if self._pool is not None and self.transport == self._pool.request:
+                    status, response_headers, raw = self._pool.request(
+                        method,
+                        url,
+                        request_headers,
+                        encoded_body,
+                        remaining,
+                        accept_gzip=True,
+                        idempotent=is_idempotent,
+                    )
+                else:
+                    status, response_headers, raw = self.transport(
+                        method, url, request_headers, encoded_body, remaining
+                    )
             except TimeoutError as error:
                 failure = SparkRayTimeoutError(f"request exceeded the local {timeout}s timeout")
                 failure.__cause__ = error
-            except OSError as error:
+            except (OSError, http.client.HTTPException) as error:
                 failure = SparkRayConnectionError(f"network request failed: {error}")
                 failure.__cause__ = error
             else:
@@ -2822,16 +3767,18 @@ class SparkRayClient(_Core):
                             request_id=_request_id(response_headers),
                         )
                     if not enveloped:
-                        return payload
+                        return payload, response_headers
                     if isinstance(payload, Mapping) and payload.get("code") == 200:
                         if "data" not in payload:
                             raise SparkRayApiError(
                                 "successful envelope omitted data",
                                 status=status,
                                 code=200,
-                                request_id=_request_id(response_headers, payload.get("request_id")),
+                                request_id=_request_id(
+                                    response_headers, payload.get("request_id")
+                                ),
                             )
-                        return payload["data"]
+                        return payload["data"], response_headers
                 failure = self._api_error(
                     status,
                     response_headers,
@@ -2847,7 +3794,12 @@ class SparkRayClient(_Core):
             # rather than a local timeout that buries what it said.
             if retry_after is not None and retry_after > min(MAX_RETRY_AFTER_SECONDS, left):
                 raise failure
-            self.sleep(min(self._retry_delay(attempt, retry_after), max(0.0, left)))
+            delay = self._retry_delay(attempt, retry_after)
+            if retry_after is not None:
+                delay = min(delay, max(retry_after, left))
+            else:
+                delay = min(delay, max(0.0, left))
+            self.sleep(delay)
             attempt += 1
 
 
@@ -2866,9 +3818,10 @@ def _decode_json(raw: bytes) -> Any:
 class AsyncSparkRayClient(_Core):
     """Async counterpart of :class:`SparkRayClient`, with the same behavior and no dependencies.
 
-    Each HTTP request runs on a worker thread via :func:`asyncio.to_thread`; waiting, the guarded
-    run, pagination and streaming are driven from the event loop with the same decisions as the
-    sync client. Use ``async with AsyncSparkRayClient() as client:``.
+    Each HTTP request runs on a dedicated bounded worker thread pool so it never starves the
+    event loop's default executor; waiting, the guarded run, pagination and streaming are driven
+    from the event loop with the same decisions as the sync client. Use
+    ``async with AsyncSparkRayClient() as client:`` or call ``await client.aclose()``.
     """
 
     assets: AsyncSparkRayAssets
@@ -2880,6 +3833,7 @@ class AsyncSparkRayClient(_Core):
         base_url: str = API_BASE_URL,
         transport: Transport | None = None,
         stream_transport: StreamTransport | None = None,
+        ssl_context: ssl.SSLContext | None = None,
         sleep: Callable[[float], None] | None = None,
         monotonic: Callable[[], float] = time.monotonic,
         wall_time: Callable[[], float] = time.time,
@@ -2889,12 +3843,16 @@ class AsyncSparkRayClient(_Core):
         stream_timeout_seconds: float = STREAM_IDLE_TIMEOUT_SECONDS,
         wait_timeout_seconds: float | None = None,
         max_retries: int = DEFAULT_MAX_RETRIES,
+        max_workers: int = DEFAULT_ASYNC_MAX_WORKERS,
     ) -> None:
+        if isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers < 1:
+            raise ValueError("max_workers must be a positive integer")
         self._sync = SparkRayClient(
             api_key=api_key,
             base_url=base_url,
             transport=transport,
             stream_transport=stream_transport,
+            ssl_context=ssl_context,
             sleep=sleep or time.sleep,
             monotonic=monotonic,
             wall_time=wall_time,
@@ -2912,11 +3870,32 @@ class AsyncSparkRayClient(_Core):
         self.random_value = random_value
         self.request_timeout_seconds = request_timeout_seconds
         self.wait_timeout_seconds = wait_timeout_seconds
-        self.assets = AsyncSparkRayAssets(self._sync.assets)
+        self._executor = ThreadPoolExecutor(
+            max_workers=max_workers, thread_name_prefix="sparkray-async"
+        )
+        self._closed = False
+        self._executor_finalizer = weakref.finalize(self, self._executor.shutdown, False)
+        self.assets = AsyncSparkRayAssets(self._sync.assets, _run=self._to_thread)
+
+    async def _to_thread(self, func: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
+        if self._closed:
+            raise RuntimeError("AsyncSparkRayClient is closed")
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(
+            self._executor, functools.partial(func, *args, **kwargs)
+        )
 
     @property
     def base_url(self) -> str:
         return self._sync.base_url
+
+    async def aclose(self) -> None:
+        """Close pooled connections and shut down the dedicated worker executor."""
+        if self._closed:
+            return
+        self._closed = True
+        self._sync.close()
+        self._executor.shutdown(wait=True)
 
     async def __aenter__(self) -> AsyncSparkRayClient:
         return self
@@ -2927,12 +3906,12 @@ class AsyncSparkRayClient(_Core):
         exc: BaseException | None,
         tb: TracebackType | None,
     ) -> None:
-        return None
+        await self.aclose()
 
     # ── Models ────────────────────────────────────────────────────────────
 
     async def list_model_ids(self) -> dict[str, Any]:
-        return await asyncio.to_thread(self._sync.list_model_ids)
+        return await self._to_thread(self._sync.list_model_ids)
 
     async def list_models(
         self,
@@ -2944,21 +3923,21 @@ class AsyncSparkRayClient(_Core):
         include_schema: bool | None = None,
         include_examples: bool | None = None,
     ) -> dict[str, Any]:
-        return await asyncio.to_thread(
+        return await self._to_thread(
             self._sync.list_models,
             modality=modality, provider=provider, task=task, search=search,
             include_schema=include_schema, include_examples=include_examples,
         )
 
     async def get_model(self, model: str) -> dict[str, Any]:
-        return await asyncio.to_thread(self._sync.get_model, model)
+        return await self._to_thread(self._sync.get_model, model)
 
     # ── Tasks ─────────────────────────────────────────────────────────────
 
     async def quote_task(
         self, *, model: str, input_data: Mapping[str, Any] | None = None
     ) -> dict[str, Any]:
-        return await asyncio.to_thread(self._sync.quote_task, model=model, input_data=input_data)
+        return await self._to_thread(self._sync.quote_task, model=model, input_data=input_data)
 
     async def create_task(
         self,
@@ -2970,7 +3949,7 @@ class AsyncSparkRayClient(_Core):
         webhook_url: str | None = None,
         callback_url: str | None = None,
     ) -> dict[str, Any]:
-        return await asyncio.to_thread(
+        return await self._to_thread(
             self._sync.create_task,
             model=model, input_data=input_data, idempotency_key=idempotency_key,
             expected_cost=expected_cost, webhook_url=webhook_url, callback_url=callback_url,
@@ -2979,8 +3958,15 @@ class AsyncSparkRayClient(_Core):
     async def get_task(
         self, task_id: str, *, timeout_seconds: float | None = None
     ) -> dict[str, Any]:
-        return await asyncio.to_thread(
+        return await self._to_thread(
             self._sync.get_task, task_id, timeout_seconds=timeout_seconds
+        )
+
+    async def _poll_task(
+        self, task_id: str, *, timeout_seconds: float | None = None
+    ) -> tuple[dict[str, Any], float | None]:
+        return await self._to_thread(
+            self._sync._poll_task, task_id, timeout_seconds=timeout_seconds
         )
 
     async def list_tasks(
@@ -2995,7 +3981,7 @@ class AsyncSparkRayClient(_Core):
         limit: int | None = None,
         cursor: str | None = None,
     ) -> dict[str, Any]:
-        return await asyncio.to_thread(
+        return await self._to_thread(
             self._sync.list_tasks,
             from_date=from_date, to_date=to_date, state=state, model=model, task_id=task_id,
             q=q, limit=limit, cursor=cursor,
@@ -3042,12 +4028,12 @@ class AsyncSparkRayClient(_Core):
         *,
         expected_cost: str | Decimal | None = None,
     ) -> dict[str, Any]:
-        return await asyncio.to_thread(
+        return await self._to_thread(
             self._sync.retry_task, task_id, idempotency_key, expected_cost=expected_cost
         )
 
     async def purge_task(self, task_id: str) -> dict[str, Any]:
-        return await asyncio.to_thread(self._sync.purge_task, task_id)
+        return await self._to_thread(self._sync.purge_task, task_id)
 
     async def wait_for_terminal(
         self,
@@ -3055,9 +4041,17 @@ class AsyncSparkRayClient(_Core):
         *,
         timeout_seconds: float | None = None,
         raise_on_failure: bool = False,
+        interval: float | None = None,
+        max_interval: float | None = None,
     ) -> dict[str, Any]:
         task_id = _require_identifier(task_id, "task_id")
-        steps = self._wait_steps(task_id, timeout_seconds, raise_on_failure)
+        steps = self._wait_steps(
+            task_id,
+            timeout_seconds,
+            raise_on_failure,
+            interval=interval,
+            max_interval=max_interval,
+        )
         return await _drive_async(steps, self._perform)
 
     async def run(
@@ -3082,16 +4076,36 @@ class AsyncSparkRayClient(_Core):
         self, rows: Sequence[Mapping[str, Any]], *, max_total_cost_usd: UsdAmount,
         concurrency: int = 4, batch_id: str = "",
     ) -> list[dict[str, Any]]:
-        """Async batch. A cancelled quote stage cannot continue into paid work."""
+        """Async batch with a sliding concurrency pool. A cancelled quote stage cannot continue."""
         ceiling = _positive_usd(max_total_cost_usd, "max_total_cost_usd")
         snapshot = _batch_rows(rows, concurrency, batch_id)
-        quotes = []
-        for start in range(0, len(snapshot), concurrency):
-            quotes.extend(await asyncio.gather(*(
-                self.quote_task(model=row["model"], input_data=row["input"])
-                for row in snapshot[start:start + concurrency]
-            )))
-        checks = _batch_guard(quotes, ceiling)
+        worker_count = min(concurrency, len(snapshot))
+
+        quotes: list[dict[str, Any] | None] = [None] * len(snapshot)
+        quote_indices = iter(range(len(snapshot)))
+        quote_errors: list[tuple[int, BaseException]] = []
+
+        async def quote_worker() -> None:
+            while not quote_errors:
+                try:
+                    idx = next(quote_indices)
+                except StopIteration:
+                    return
+                row = snapshot[idx]
+                try:
+                    quotes[idx] = await self.quote_task(
+                        model=row["model"], input_data=row["input"]
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except BaseException as error:
+                    quote_errors.append((idx, error))
+                    return
+
+        await asyncio.gather(*(quote_worker() for _ in range(worker_count)))
+        if quote_errors:
+            raise min(quote_errors, key=lambda pair: pair[0])[1]
+        checks = _batch_guard([item for item in quotes if item is not None], ceiling)
 
         async def run_row(index: int) -> dict[str, Any]:
             row = snapshot[index]
@@ -3101,20 +4115,33 @@ class AsyncSparkRayClient(_Core):
             )
             return await self.wait_for_terminal(task["taskId"], raise_on_failure=True)
 
-        results = []
-        for start in range(0, len(snapshot), concurrency):
-            indices = range(start, min(start + concurrency, len(snapshot)))
-            group = await asyncio.gather(*(run_row(i) for i in indices), return_exceptions=True)
-            for result in group:
-                if isinstance(result, BaseException):
-                    raise result
-                results.append(result)
-        return results
+        results: list[dict[str, Any] | None] = [None] * len(snapshot)
+        run_indices = iter(range(len(snapshot)))
+        run_errors: list[tuple[int, BaseException]] = []
+
+        async def run_worker() -> None:
+            while not run_errors:
+                try:
+                    idx = next(run_indices)
+                except StopIteration:
+                    return
+                try:
+                    results[idx] = await run_row(idx)
+                except asyncio.CancelledError:
+                    raise
+                except BaseException as error:
+                    run_errors.append((idx, error))
+                    return
+
+        await asyncio.gather(*(run_worker() for _ in range(worker_count)))
+        if run_errors:
+            raise min(run_errors, key=lambda pair: pair[0])[1]
+        return [item for item in results if item is not None]
 
     async def download_outputs(
         self, task: Mapping[str, Any], directory: str | os.PathLike[str],
     ) -> list[Path]:
-        return await asyncio.to_thread(self._sync.download_outputs, task, directory)
+        return await self._to_thread(self._sync.download_outputs, task, directory)
 
     async def runBatch(
         self, rows: Sequence[Mapping[str, Any]], *, maxTotalCostUsd: UsdAmount,
@@ -3129,11 +4156,13 @@ class AsyncSparkRayClient(_Core):
 
     async def _perform(self, action: Action) -> Any:
         kind = action[0]
+        if kind == "poll":
+            return await self._poll_task(action[1], timeout_seconds=action[2])
         if kind == "get":
             return await self.get_task(action[1], timeout_seconds=action[2])
         if kind == "sleep":
             if self._custom_sleep is not None:
-                await asyncio.to_thread(self._custom_sleep, action[1])
+                await self._to_thread(self._custom_sleep, action[1])
             else:
                 await asyncio.sleep(action[1])
             return None
@@ -3148,31 +4177,31 @@ class AsyncSparkRayClient(_Core):
     async def stream(
         self, *, model: str, input_data: Mapping[str, Any] | None = None
     ) -> AsyncSparkRayStream:
-        stream = await asyncio.to_thread(self._sync.stream, model=model, input_data=input_data)
-        return AsyncSparkRayStream(stream)
+        stream = await self._to_thread(self._sync.stream, model=model, input_data=input_data)
+        return AsyncSparkRayStream(stream, _run=self._to_thread)
 
     # ── Media ─────────────────────────────────────────────────────────────
 
     async def create_upload_url(self, *, content_type: str, byte_count: int) -> dict[str, Any]:
-        return await asyncio.to_thread(
+        return await self._to_thread(
             self._sync.create_upload_url, content_type=content_type, byte_count=byte_count
         )
 
     async def commit_file(self, file_id: str) -> dict[str, Any]:
-        return await asyncio.to_thread(self._sync.commit_file, file_id)
+        return await self._to_thread(self._sync.commit_file, file_id)
 
     async def get_assets_usage(self) -> AssetsUsage:
-        return await asyncio.to_thread(self._sync.get_assets_usage)
+        return await self._to_thread(self._sync.get_assets_usage)
 
     async def list_asset_entities(
         self, *, kind: str | None = None, cursor: str | None = None, limit: int | None = None
     ) -> AssetEntityList:
-        return await asyncio.to_thread(
+        return await self._to_thread(
             self._sync.list_asset_entities, kind=kind, cursor=cursor, limit=limit,
         )
 
     async def get_asset_entity(self, entity_id: str) -> AssetEntity:
-        return await asyncio.to_thread(self._sync.get_asset_entity, entity_id)
+        return await self._to_thread(self._sync.get_asset_entity, entity_id)
 
     async def enhance_prompt(
         self, prompt: str, *, task_type: str | None = None, approach: str | None = None,
@@ -3180,32 +4209,32 @@ class AsyncSparkRayClient(_Core):
         language: str | None = None, direction: str | None = None,
         idempotency_key: str | None = None,
     ) -> EnhancedPrompt:
-        return await asyncio.to_thread(
+        return await self._to_thread(
             self._sync.enhance_prompt, prompt, task_type=task_type, approach=approach, look=look,
             model=model, locale=locale, language=language, direction=direction,
             idempotency_key=idempotency_key,
         )
 
     async def import_file(self, url: str, *, token: str | None = None) -> dict[str, Any]:
-        return await asyncio.to_thread(self._sync.import_file, url, token=token)
+        return await self._to_thread(self._sync.import_file, url, token=token)
 
     async def upload_bytes(self, data: bytes, *, content_type: str) -> dict[str, Any]:
-        return await asyncio.to_thread(self._sync.upload_bytes, data, content_type=content_type)
+        return await self._to_thread(self._sync.upload_bytes, data, content_type=content_type)
 
     async def upload_file(self, path: str, *, content_type: str | None = None) -> dict[str, Any]:
-        return await asyncio.to_thread(self._sync.upload_file, path, content_type=content_type)
+        return await self._to_thread(self._sync.upload_file, path, content_type=content_type)
 
     async def create_download_url(
         self, task_id: str, key: str | None = None, *, download: bool | None = None
     ) -> dict[str, Any]:
-        return await asyncio.to_thread(
+        return await self._to_thread(
             self._sync.create_download_url, task_id, key, download=download
         )
 
     # ── Account ───────────────────────────────────────────────────────────
 
     async def get_balance(self) -> dict[str, Any]:
-        return await asyncio.to_thread(self._sync.get_balance)
+        return await self._to_thread(self._sync.get_balance)
 
     async def get_usage(
         self,
@@ -3216,7 +4245,7 @@ class AsyncSparkRayClient(_Core):
         state: str | None = None,
         origin: str | None = None,
     ) -> dict[str, Any]:
-        return await asyncio.to_thread(
+        return await self._to_thread(
             self._sync.get_usage,
             from_date=from_date, to_date=to_date, model=model, state=state, origin=origin,
         )

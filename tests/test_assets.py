@@ -549,7 +549,10 @@ class ReasonTests(unittest.TestCase):
         page = make_client(transport, max_retries=3, sleeps=sleeps).assets.list()
         self.assertEqual(page, {"items": []})
         self.assertEqual(len(transport.calls), 2)
-        self.assertEqual(sleeps, [1.0])
+        # Positive jitter (+0..20%) on Retry-After: with random_value=0.5, 1.0 -> 1.1.
+        self.assertEqual(len(sleeps), 1)
+        self.assertGreaterEqual(sleeps[0], 1.0)
+        self.assertLessEqual(sleeps[0], 1.2)
 
 
 UPLOAD_TICKET = {

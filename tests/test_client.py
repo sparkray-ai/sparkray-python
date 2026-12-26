@@ -462,10 +462,10 @@ class WaitTests(unittest.TestCase):
                 # Starts at 2 s and backs off towards 5 s.
                 self.assertEqual(delays, [2.0, 3.0])
 
-    def test_polling_backs_off_to_at_most_five_seconds(self):
+    def test_polling_backs_off_progressively_to_twenty_seconds(self):
         clock = [0.0]
         delays = []
-        transport = QueueTransport([bare(record("sr_1", "running"))] * 6
+        transport = QueueTransport([bare(record("sr_1", "running"))] * 8
                                    + [bare(record("sr_1", "succeeded"))])
 
         def sleep(seconds):
@@ -475,7 +475,8 @@ class WaitTests(unittest.TestCase):
         make_client(transport, sleep=sleep, monotonic=lambda: clock[0]).wait_for_terminal(
             "sr_1", timeout_seconds=600.0
         )
-        self.assertEqual(delays, [2.0, 3.0, 4.5, 5.0, 5.0, 5.0])
+        # First 15 s stays snappy (2 -> 3 -> 4.5), then backs off progressively to 20 s.
+        self.assertEqual(delays, [2.0, 3.0, 4.5, 6.75, 10.125, 15.1875, 20.0, 20.0])
 
     def test_failed_tasks_are_returned_or_raised_with_their_details(self):
         failed = record("sr_1", "failed", errorCode="content_rejected",
@@ -673,7 +674,11 @@ class RetryPolicyTests(unittest.TestCase):
             bare(record()),
         ])
         make_client(transport, sleep=delays.append).get_task("sr_1")
-        self.assertEqual(delays, [3.0])
+        # Retry-After is honoured with positive jitter (+0..20%): 3.0 -> 3.3 at random_value=0.5.
+        self.assertEqual(len(delays), 1)
+        self.assertGreaterEqual(delays[0], 3.0)
+        self.assertLessEqual(delays[0], 3.6)
+        self.assertAlmostEqual(delays[0], 3.3)
 
         long_wait = QueueTransport([
             (429, {"Retry-After": "120"}, b'{"error":{"code":"rate_limit_exceeded"}}'),
