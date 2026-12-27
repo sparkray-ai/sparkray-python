@@ -1,0 +1,68 @@
+site_name: SparkRay Python SDK
+site_description: Official Python SDK for SparkRay — image, video, audio, and text generation behind one API with direct USD pay-as-you-go metering.
+site_url: https://sparkray.readthedocs.io/en/latest/
+repo_url: https://github.com/sparkray-ai/sparkray-python
+repo_name: sparkray-ai/sparkray-python
+copyright: >-
+  &copy; SparkRay &middot;
+  <a href="https://sparkray.ai">sparkray.ai</a> &middot;
+  <a href="https://sparkray.ai/docs">Official Docs</a> &middot;
+  <a href="https://status.sparkray.ai">Status</a>
+
+theme:
+  name: material
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: black
+      accent: deep orange
+      toggle:
+        icon: material/weather-night
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: black
+      accent: deep orange
+      toggle:
+        icon: material/weather-sunny
+        name: Switch to light mode
+  features:
+    - navigation.instant
+    - navigation.tabs
+    - navigation.sections
+    - navigation.top
+    - content.code.copy
+    - search.suggest
+    - search.highlight
+
+extra:
+  homepage: https://sparkray.ai
+  social:
+    - icon: fontawesome/solid/globe
+      link: https://sparkray.ai
+      name: SparkRay Website
+    - icon: fontawesome/solid/book
+      link: https://sparkray.ai/docs
+      name: SparkRay Official Documentation
+    - icon: fontawesome/brands/github
+      link: https://github.com/sparkray-ai/sparkray-python
+      name: SparkRay Python SDK on GitHub
+
+markdown_extensions:
+  - admonition
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.superfences
+  - pymdownx.inlinehilite
+  - tables
+  - toc:
+      permalink: true
+
+nav:
+  - Overview: index.md
+  - Quickstart: quickstart.md
+  - USD Metering & Spend Safety: pricing-and-safety.md
+  - API Reference: api-reference.md
+  - Webhooks & Errors: webhooks-and-errors.md
+  - SparkRay Docs ↗: https://sparkray.ai/docs
+  - SparkRay Website ↗: https://sparkray.ai
