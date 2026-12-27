@@ -469,7 +469,8 @@ class ConnectionPoolAndStreamingTests(unittest.TestCase):
             if proc.returncode != 0:
                 self.skipTest("openssl unavailable for loopback TLS test")
 
-            server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            server_ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+            server_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
             server_ctx.load_cert_chain(certfile=cert_path, keyfile=key_path)
 
             class Handler(http.server.BaseHTTPRequestHandler):
