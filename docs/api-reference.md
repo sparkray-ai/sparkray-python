@@ -1,6 +1,6 @@
 # API Reference
 
-Complete Python SDK reference for `sparkray` (v0.2.1). For REST and OpenAI-compatible HTTP endpoint schemas, see **[sparkray.ai/docs](https://sparkray.ai/docs)** and the [SparkRay Homepage](https://sparkray.ai).
+Complete Python SDK reference for `sparkray` (v0.2.2). For REST and OpenAI-compatible HTTP endpoint schemas, see **[sparkray.ai/docs](https://sparkray.ai/docs)** and the [SparkRay Homepage](https://sparkray.ai).
 
 ## Clients
 

@@ -1,0 +1,26 @@
+cff-version: 1.2.0
+title: "SparkRay Python SDK"
+message: "If you use the SparkRay Python SDK in your research, benchmarks, or software, please cite it using the metadata below."
+type: software
+authors:
+  - name: "SparkRay Engineering"
+    website: "https://sparkray.ai"
+    email: "engineering@sparkray.ai"
+repository-code: "https://github.com/sparkray-ai/sparkray-python"
+url: "https://sparkray.ai"
+abstract: >-
+  Official zero-dependency Python SDK for SparkRay, providing synchronous and asynchronous
+  clients, streaming text generation, file uploads, webhook verification, and fail-closed
+  USD spend guards for multimodal AI image, video, audio, and LLM generation APIs.
+keywords:
+  - sparkray
+  - python-sdk
+  - multimodal-ai
+  - image-generation
+  - video-generation
+  - text-to-speech
+  - speech-to-text
+  - api-client
+license: MIT
+version: "0.2.2"
+date-released: "2026-12-27"

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.2 — 2026-12-27
+
+### Added
+
+- Added `CITATION.cff` software citation metadata (`cff-version: 1.2.0`) for reproducible academic and engineering citations and Zenodo DOI archiving.
+- Added Read the Docs (`mkdocs.yml` and `.readthedocs.yaml`) API and user documentation site.
+
 ## 0.2.1 — 2026-12-26
 
 ### Changed
