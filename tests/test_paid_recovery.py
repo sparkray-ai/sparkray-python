@@ -41,7 +41,8 @@ PROXY_400 = (
 class Backend:
     """Creates, replays, quotes and polls. ``create_script`` overrides the next creates in order:
     an exception is raised after the task is stored, a tuple is an error before it, bytes are the
-    body of a proxy's own 400, "garbled" answers 202 with a broken body, None behaves normally."""
+    body of a proxy's own 400, "garbled" answers 202 with a broken body, "price rose" refuses a task
+    that is already stored under its key, None behaves normally."""
 
     def __init__(self, *, bad=(), price="0.20", create_script=(), poll_error=None):
         self.bad = set(bad)
@@ -59,9 +60,11 @@ class Backend:
         self.on_poll = None
 
     @staticmethod
-    def error(status, code, message, headers=None):
+    def error(status, code, message, headers=None, reason=None):
         kind = "invalid_request_error" if status in (400, 404, 409, 413) else "api_error"
         body = {"error": {"message": message, "type": kind, "code": code, "param": None}}
+        if reason:
+            body["error"]["reason"] = reason
         return status, headers or {}, json.dumps(body).encode()
 
     def __call__(self, method, url, headers, body, timeout):
@@ -116,6 +119,10 @@ class Backend:
             if self.reject_new:
                 self.tasks[task_id]["ends"] = "failed"
                 return self.error(*UNAVAILABLE)
+            if step == "price rose":
+                self.tasks[task_id]["ends"] = "failed"
+                return self.error(409, "invalid_request", "review the updated price",
+                                  {"X-SparkRay-Task-Id": task_id}, "PRICE_CHANGED")
         if isinstance(step, BaseException):
             raise step
         headers = {"X-SparkRay-Task-Id": task_id}
@@ -135,7 +142,8 @@ class Backend:
 
 
 def call(client_kind, backend, method, /, *args, client_options=None, **kwargs):
-    options = {"sleep": lambda _: None, "random_value": lambda: 0.5, **(client_options or {})}
+    options = {"base_url": "http://127.0.0.1:1", "sleep": lambda _: None,
+               "random_value": lambda: 0.5, **(client_options or {})}
     if client_kind == "sync":
         return getattr(SparkRayClient(KEY, transport=backend, **options), method)(*args, **kwargs)
 
@@ -218,6 +226,41 @@ class CreateErrorTests(BothClients):
                 self.assertEqual({error.idempotency_key}, set(backend.keys))
                 self.assertNotIn("may have been created", str(error))
                 self.assertEqual(len(backend.keys), 3 if step is LIMITED else 1)
+
+    def test_a_price_change_settles_an_earlier_unclear_attempt(self):
+        # The key is looked up before the price is checked, so no task exists under it.
+        for kind in self.each():
+            backend = Backend(create_script=[UNAVAILABLE, "price rose"])
+            error = self.run_fails(kind, backend, sparkray.SparkRayPriceChangedError)
+            self.assertFalse(error.outcome_unknown)
+            self.assertIsNone(error.task_id)
+            self.assertEqual(error.reason, "PRICE_CHANGED")
+            self.assertEqual(backend.keys, [error.idempotency_key] * 2)
+            self.assertNotIn("may have been created", str(error))
+            self.assertIn("new Idempotency-Key", error.recovery)
+
+    def test_a_price_change_or_a_413_settles_a_dropped_connection(self):
+        for kind in self.each():
+            for answer, error_class, advice in (
+                ((409, "invalid_request", "no", None, "PRICE_CHANGED"),
+                 sparkray.SparkRayPriceChangedError, "new Idempotency-Key"),
+                ((413, "payload_too_large", "request body too large"),
+                 sparkray.SparkRayInvalidRequestError, "sparkray:// reference"),
+            ):
+                keys = []
+
+                def transport(method, url, headers, body, timeout, keys=keys, answer=answer):
+                    keys.append(headers["Idempotency-Key"])
+                    if len(keys) == 1:
+                        raise ConnectionResetError("reset")
+                    return Backend.error(*answer)
+
+                error = self.failing(kind, transport, "create_task", error_class, model=MODEL,
+                                     expected_cost="0.20")
+                self.assertEqual(keys, [error.idempotency_key] * 2)
+                self.assertFalse(error.outcome_unknown)
+                self.assertNotIn("identical request", f"{error} {error.recovery}")
+                self.assertIn(advice, error.recovery)
 
     def test_the_task_id_header_counts_only_on_a_2xx(self):
         for kind in self.each():
@@ -489,6 +532,49 @@ class BatchTests(BothClients):
             self.assertEqual([item["taskId"] for item in done], ["sr_1", "sr_4", "sr_3"])
             self.assertEqual(backend.creates[-1][1]["expectedCost"], "0.30")
 
+    def test_a_row_continues_under_a_new_key_after_a_price_change(self):
+        for kind in self.each():
+            for as_json in (False, True):
+                backend = Backend(create_script=["price rose"])
+                manifest = rows("a", "b")
+                first = self.batch_fails(kind, backend, sparkray.SparkRayPriceChangedError,
+                                         manifest)
+                old = backend.keys[0]
+                self.assertEqual(self.statuses(first), ["not_created", "succeeded"])
+                self.assertEqual(backend.keys.count(old), 1)
+                self.assertEqual(first.idempotency_key, old)
+                self.assertEqual(first.rows[0].idempotency_key, f"{old}-r1")
+
+                # Refused once more, this time before anything is stored: the next key again.
+                backend.create_script = [(409, "invalid_request", "no", None, "PRICE_CHANGED")]
+                resume = [row.to_dict() for row in first.rows] if as_json else first.rows
+                second = self.batch_fails(kind, backend, sparkray.SparkRayPriceChangedError,
+                                          manifest, resume=resume)
+                self.assertEqual(self.statuses(second), ["not_created", "succeeded"])
+
+                backend.price = "0.30"
+                self.batch(kind, backend, manifest, resume=second.rows)
+                self.assertEqual(backend.paid, ["b", "a"])
+                self.assertEqual(backend.creates[-1][1]["expectedCost"], "0.30")
+                self.assertEqual([key for key in backend.keys if key.startswith(old)],
+                                 [old, f"{old}-r1", f"{old}-r2"])
+
+    def test_a_price_change_settles_an_uncertain_row(self):
+        for kind in self.each():
+            options = {"client_options": {"max_retries": 0}}
+            backend = Backend(create_script=[UNAVAILABLE])
+            first = self.batch_fails(kind, backend, sparkray.SparkRayServerError, rows("a"),
+                                     **options)
+            self.assertEqual(self.statuses(first), ["unknown"])
+            backend.price = "0.30"
+            second = self.batch_fails(kind, backend, sparkray.SparkRayPriceChangedError, rows("a"),
+                                      resume=first.rows, **options)
+            self.assertEqual(self.statuses(second), ["not_created"])
+            self.assertEqual(backend.keys, [first.idempotency_key] * 2)
+            self.batch(kind, backend, rows("a"), resume=second.rows, **options)
+            self.assertEqual(backend.keys[2:], [f"{first.idempotency_key}-r1"])
+            self.assertEqual(backend.paid, ["a"])
+
     def test_an_unclear_create_is_resent_exactly_as_it_was(self):
         for kind in self.each():
             backend = Backend(create_script=[None, ConnectionResetError("reset")])
@@ -528,6 +614,14 @@ class BatchTests(BothClients):
             self.assertFalse(second.outcome_unknown)
             self.batch(kind, backend, rows("a", "B"), resume=second.rows, **options)
             self.assertEqual(backend.paid, ["a", "B"])
+
+            # A 413 settles it too: the earlier create sent the same body.
+            backend = Backend(create_script=[UNAVAILABLE, (413, "payload_too_large", "too large")])
+            first = self.batch_fails(kind, backend, sparkray.SparkRayServerError, rows("b"),
+                                     **options)
+            second = self.batch_fails(kind, backend, sparkray.SparkRayInvalidRequestError,
+                                      rows("b"), resume=first.rows, **options)
+            self.assertEqual(self.statuses(second), ["not_created"])
 
             # A 400 that follows another lost answer in the same call settles nothing.
             backend = Backend(create_script=[UNAVAILABLE])
@@ -583,6 +677,16 @@ class BatchTests(BothClients):
                     backend.create_script = [None, (status, sent, "refused")]
                     error = self.batch_fails_with(kind, backend, status, rows("a", "b"))
                     self.assertEqual(self.statuses(error), ["succeeded", expected], (status, sent))
+
+    def test_a_row_that_is_too_large_has_no_task_and_does_not_stop_the_others(self):
+        for kind in self.each():
+            backend = Backend()
+            self.batch(kind, backend, rows("a", "b", "c"))
+            backend.create_script = [None, (413, "payload_too_large", "request body too large")]
+            error = self.batch_fails(kind, backend, sparkray.SparkRayInvalidRequestError,
+                                     rows("a", "b", "c"))
+            self.assertEqual(self.statuses(error), ["succeeded", "not_created", "succeeded"])
+            self.assertEqual(len(backend.creates), 6)
 
     def test_an_error_that_would_hit_every_row_stops_new_creates(self):
         for kind in self.each():
@@ -847,6 +951,7 @@ class Rewriter:
     DECLINED = (400, 400, "This prompt could not be enhanced. You were not charged.",
                 "CONTENT_REJECTED")
     OFFLINE = (503, 503, "prompt enhancement is unavailable", "ENHANCEMENT_UNAVAILABLE")
+    OTHER = (409, 409, "use a new idempotency key for a different request", "IDEMPOTENCY_CONFLICT")
     LOW = (402, 40201, "insufficient balance to enhance prompt", None)
 
     def __init__(self, *script):
@@ -930,6 +1035,7 @@ class RewriteErrorTests(BothClients):
     def test_a_clear_refusal_carries_the_key_and_is_sent_once(self):
         for kind in self.each():
             for step, error_class in ((Rewriter.LOW, sparkray.SparkRayInsufficientBalanceError),
+                                      (Rewriter.OTHER, sparkray.SparkRayIdempotencyConflictError),
                                       (Rewriter.OFFLINE, sparkray.SparkRayServerError)):
                 backend = Rewriter(step)
                 error = self.failing(kind, backend, "enhance_prompt", error_class, "sun",

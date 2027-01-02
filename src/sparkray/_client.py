@@ -119,13 +119,14 @@ RETRYABLE_HTTP = frozenset({429, 500, 502, 503, 504})
 _ROW_REFUSED_HTTP = frozenset({400, 404, 409, 413, 422})
 # The ``error.type`` and ``error.code`` the server sends with each of them. A gateway in between may
 # answer the same status in the same format, but with values of its own.
-_CREATE_REFUSALS: Mapping[int, tuple[str, str]] = {
-    400: ("invalid_request_error", "invalid_request"),
-    404: ("invalid_request_error", "model_not_found"),
-    409: ("invalid_request_error", "invalid_request"),
-    413: ("invalid_request_error", "invalid_request"),
-    422: ("api_error", "task_creation_failed"),
-}
+_CREATE_REFUSALS = frozenset({
+    (400, "invalid_request_error", "invalid_request"),
+    (404, "invalid_request_error", "model_not_found"),
+    (409, "invalid_request_error", "invalid_request"),
+    (413, "invalid_request_error", "invalid_request"),
+    (413, "invalid_request_error", "payload_too_large"),
+    (422, "api_error", "task_creation_failed"),
+})
 # run_batch(retry_failed=True) redoes a failed row under "<key>-r1", "<key>-r2", ... up to this.
 BATCH_REDO_LIMIT = 20
 
@@ -142,15 +143,28 @@ KEY_CAPABILITIES = frozenset({
 
 # Machine-readable reasons the job surface attaches to a failed response as ``data.reason``.
 # The server may add reasons later, so treat the set as open: SparkRayApiError.reason carries any
-# string the server sends, unchanged.
+# string the server sends, unchanged. ``error.reason`` of the unified surface has a few of its own:
+# IP_NOT_ALLOWED, MODEL_NOT_AVAILABLE and UNSUPPORTED_PARAMETER.
 ERROR_REASONS = frozenset({
     "ASSET_UNAVAILABLE",
     "CONFLICT",
+    "CONTENT_REJECTED",
+    "ENHANCEMENT_FAILED",
+    "ENHANCEMENT_UNAVAILABLE",
+    "IDEMPOTENCY_CONFLICT",
+    "INPUT_INVALID",
     "INVALID_FILTER",
+    "INVALID_PILOT",
     "LIBRARY_FULL",
+    "NOTICE_OPTIONS_CONFLICT",
+    "PILOT_PENDING",
+    "PRICE_CHANGED",
     "QUOTE_REQUIRED",
+    "REQUEST_ALREADY_RECEIVED",
     "RETRY_IN_BATCH",
     "RETRY_UNAVAILABLE",
+    "WAVE_LIMIT",
+    "WAVE_STAGE_CHANGED",
 })
 # The subset that concerns the asset library and stored outputs.
 ASSET_ERROR_REASONS = frozenset({"ASSET_UNAVAILABLE", "LIBRARY_FULL"})
@@ -218,6 +232,10 @@ OUTPUT_LIST_KEYS = (
 # What to do about a job-surface business code. These are the cases where blind retrying is either
 # useless or wrong.
 RECOVERY_BY_CODE: Mapping[int, str] = {
+    413: (
+        "the request is too large, and sending it unchanged fails again. For media inside a model "
+        "input, upload the file and send its sparkray:// reference instead"
+    ),
     40004: (
         "the request is valid but this parameter combination is not supported: change the "
         "parameter named in the message, or pick another model. The identical request fails again"
@@ -240,9 +258,9 @@ RECOVERY_BY_CODE: Mapping[int, str] = {
         "Changing the key or its permissions does not help"
     ),
     40901: (
-        "the price is higher than the expectedCost you sent, and nothing was created: quote again "
-        "and review the new price. To accept it, create the task again with the new expectedCost "
-        "under a new Idempotency-Key (the request changed)"
+        "the price rose, and nothing was charged: quote again and review the new price. To accept "
+        "it, create the task again with the new expectedCost under a new Idempotency-Key. Do not "
+        "send the old key again: it may be used up"
     ),
     42901: (
         "too many active tasks: wait for a running task to finish before creating another. "
@@ -294,7 +312,8 @@ class SparkRayApiError(SparkRayError, RuntimeError):
       surface's string code (for example ``"invalid_api_key"``); None when absent.
     - ``type``: the unified surface's ``error.type`` (for example ``"permission_error"``).
     - ``message``: the server's message, or a local description.
-    - ``reason``: the job surface's ``data.reason`` (see ERROR_REASONS), passed through verbatim.
+    - ``reason``: ``data.reason`` of the job surface (see ERROR_REASONS) or ``error.reason`` of the
+      unified surface, passed through verbatim.
     - ``request_id``: quote it to support.
     - ``retry_after_seconds``: the server's Retry-After, when it sent one.
 
@@ -344,6 +363,10 @@ class SparkRayApiError(SparkRayError, RuntimeError):
             )
         if isinstance(self.code, int) and self.code in RECOVERY_BY_CODE:
             return RECOVERY_BY_CODE[self.code]
+        if self.reason == "UNSUPPORTED_PARAMETER":
+            return RECOVERY_BY_CODE[40004]
+        if self.status == 413:
+            return RECOVERY_BY_CODE[413]
         return self.default_recovery
 
 
@@ -432,9 +455,11 @@ class SparkRayConflictError(SparkRayApiError):
 
 
 class SparkRayPriceChangedError(SparkRayConflictError):
-    """409 / 40901: the reservation would exceed the ``expectedCost`` sent. Nothing was created.
+    """409 / 40901: the reservation would exceed the ``expectedCost`` sent, or the price rose during
+    submission. Nothing was charged.
 
-    Never resubmitted automatically: accepting a higher price is the caller's decision.
+    Never resubmitted automatically: accepting a higher price is the caller's decision, and it needs
+    a new Idempotency-Key.
     """
 
     default_recovery = RECOVERY_BY_CODE[40901]
@@ -626,12 +651,23 @@ _CLASS_BY_UNIFIED_CODE: Mapping[str, type[SparkRayApiError]] = {
     "not_found": SparkRayNotFoundError,
     "model_not_found": SparkRayNotFoundError,
 }
-# ``error.code`` values that settle the class of a 402 or 403 whatever the message says: the
-# wording of these messages has changed before.
+# Reasons that settle the class. Servers from before they were added send none, so the codes and
+# messages below still count, and a reason that is not listed here decides nothing.
+_CLASS_BY_STATUS_AND_REASON: Mapping[tuple[int, str], type[SparkRayApiError]] = {
+    (403, "IP_NOT_ALLOWED"): SparkRayIpNotAllowedError,
+    (403, "MODEL_NOT_AVAILABLE"): SparkRayModelUnavailableError,
+    (409, "IDEMPOTENCY_CONFLICT"): SparkRayIdempotencyConflictError,
+    (409, "PRICE_CHANGED"): SparkRayPriceChangedError,
+}
+# ``error.code`` values that settle the class whatever the message says: the wording of these
+# messages has changed before.
 _CLASS_BY_STATUS_AND_CODE: Mapping[tuple[int, str], type[SparkRayApiError]] = {
     (402, "insufficient_balance"): SparkRayInsufficientBalanceError,
     (402, "spend_cap_exceeded"): SparkRaySpendCapExceededError,
     (403, "model_not_allowed"): SparkRayModelNotAllowedError,
+    (403, "model_not_available"): SparkRayModelUnavailableError,
+    (409, "idempotency_conflict"): SparkRayIdempotencyConflictError,
+    (429, "concurrency_limit"): SparkRayConcurrencyLimitError,
 }
 # Stable English messages that refine a status, for responses whose code does not (the unified
 # surface answers several kinds of 403 as "forbidden"); each entry applies to its own status only.
@@ -671,8 +707,10 @@ def _status_from_code(code: object, fallback: int) -> int:
 
 
 def _error_class(
-    status: int, code: object, message: str, *, pricing: bool
+    status: int, code: object, message: str, *, reason: str | None, pricing: bool
 ) -> type[SparkRayApiError]:
+    if reason is not None and (status, reason) in _CLASS_BY_STATUS_AND_REASON:
+        return _CLASS_BY_STATUS_AND_REASON[status, reason]
     if isinstance(code, int) and not isinstance(code, bool) and code in _CLASS_BY_ENVELOPE_CODE:
         return _CLASS_BY_ENVELOPE_CODE[code]
     if isinstance(code, str) and (status, code) in _CLASS_BY_STATUS_AND_CODE:
@@ -728,7 +766,9 @@ class _CreateOutcome:
         # Only a 2xx may name the task: the server also sets the header on a 503 that refused the
         # task and charged nothing.
         self.task_id = _header(headers, TASK_ID_HEADER) if 200 <= status < 300 else None
-        if 400 <= status < 500 and status != 408:
+        if status == 413:
+            self.unknown = False  # every attempt sent the same body, so none was accepted
+        elif 400 <= status < 500 and status != 408:
             self.unknown = self._earlier
 
 
@@ -757,12 +797,15 @@ def _attach_create(error: BaseException, key: str, outcome: _CreateOutcome) -> N
     if outcome.task_id:
         _attach_accepted(error, key, outcome.task_id)
         return
+    # The server looks the key up before it checks the price, so a price refusal also proves that
+    # no earlier attempt left a task.
+    unknown = outcome.unknown and not isinstance(error, SparkRayPriceChangedError)
     advice = (
         "The task may have been created. Send the identical request again (same input and "
         f"expected_cost) with idempotency_key={key!r}: an existing task is returned instead of a "
         "second paid one"
-    ) if outcome.unknown else ""
-    _attach(error, advice, idempotency_key=key, task_id=None, outcome_unknown=outcome.unknown)
+    ) if unknown else ""
+    _attach(error, advice, idempotency_key=key, task_id=None, outcome_unknown=unknown)
 
 
 # Reasons of a rewrite that ended without a charge. Its key stays taken all the same.
@@ -773,12 +816,15 @@ def _attach_rewrite(error: BaseException, key: str, outcome: _CreateOutcome) -> 
     """Details of a paid prompt rewrite that returned nothing.
 
     Unlike a create, the same key only finds a rewrite that finished. One that is still running,
-    or that ended without a charge, answers 409.
+    or that ended without a charge, answers 409. So does the key of another rewrite, and then the
+    error says so itself.
     """
     reason = getattr(error, "reason", None)
-    conflict = isinstance(error, SparkRayConflictError)
+    other = isinstance(error, SparkRayIdempotencyConflictError)
+    conflict = isinstance(error, SparkRayConflictError) and not other
     unknown = conflict or (
         outcome.unknown
+        and not other
         and reason not in _REWRITE_FAILED_REASONS
         and reason != "ENHANCEMENT_UNAVAILABLE"  # refused before anything was reserved
     )
@@ -1861,7 +1907,7 @@ def is_asset_error_reason(value: object) -> bool:
 
 
 def _failure_reason(data: object) -> str | None:
-    """``data.reason`` of a failure envelope, or None."""
+    """The ``reason`` in a failure envelope's ``data`` or in a unified ``error``, or None."""
     if not isinstance(data, Mapping):
         return None
     reason = data.get("reason")
@@ -2693,6 +2739,10 @@ class _Core:
                     self._batch_create_failed(row, error, uncertain)
                     if uncertain and row.status == "unknown":
                         row.expected_cost = earlier_cost
+                    if isinstance(error, SparkRayPriceChangedError):
+                        # The refused create may have used up its key: continue under the next one.
+                        job.redo += 1
+                        row.idempotency_key = job.key
                     raise
                 row.task_id = created["taskId"]
                 row.status = "accepted"
@@ -2743,9 +2793,10 @@ class _Core:
             )
         elif getattr(error, "outcome_unknown", False) or (
             # Refused before the earlier create was looked up. The input and the price are checked
-            # after it, so the server's 400 or a changed price proves that it left no task.
+            # after it, so the server's 400 or a changed price proves that it left no task. So does
+            # its 413, because the earlier create sent the same body.
             uncertain
-            and not (getattr(error, "status", None) == 400 and _refused_by_server(error))
+            and not (getattr(error, "status", None) in (400, 413) and _refused_by_server(error))
             and not isinstance(error, SparkRayPriceChangedError)
         ):
             row.status = "unknown"
@@ -2771,6 +2822,9 @@ class BatchRow:
     ``not_created`` covers this call and the rows given as ``resume``. A row refused before the
     server looked up its key (401, 402, 403, 429), or never sent, can still have a task from an
     earlier run whose rows were not passed.
+
+    ``idempotency_key`` is the key of the row's create. After a price change it is the new key that
+    ``resume`` will use.
 
     Pass the rows of the most recent error back as ``run_batch(..., resume=error.rows)``.
     ``to_dict`` gives a JSON-safe form that ``resume`` accepts as well, to continue in another
@@ -3003,7 +3057,7 @@ def _refused_by_server(error: BaseException | None) -> bool:
     """Whether the server itself refused this create. Any other answer with the same status may be
     a proxy's own, which says nothing about the key: the server never saw the request."""
     return isinstance(error, SparkRayApiError) and (
-        (error.type, error.code) == _CREATE_REFUSALS.get(error.status)
+        (error.status, error.type, error.code) in _CREATE_REFUSALS
     )
 
 
@@ -4081,7 +4135,8 @@ class SparkRayClient(_Core):
         Every error carries the key that was used as ``idempotency_key``. After an unclear answer
         (``outcome_unknown``) send the same request again under it: a finished rewrite is returned
         without a second charge, while one that is still running or failed answers 409. Use a key
-        for one request only: with another prompt it still returns the first rewrite.
+        for one request only: with another prompt or setting it answers 409 as well
+        (SparkRayIdempotencyConflictError).
         """
         fields = {
             "prompt": _require_text(prompt, "prompt"), "task": task_type, "approach": approach,
@@ -4325,24 +4380,25 @@ class SparkRayClient(_Core):
         reason: str | None = None
         body_request_id: object = None
         if isinstance(payload, Mapping):
+            body_request_id = payload.get("request_id")
             unified = payload.get("error")
             if isinstance(unified, Mapping):
                 message = unified.get("message")
                 code = unified.get("code")
                 error_type = unified.get("type")
                 param = unified.get("param")
+                reason = _failure_reason(unified)
             else:
                 code = payload.get("code")
                 message = payload.get("msg")
                 reason = _failure_reason(payload.get("data"))
-                body_request_id = payload.get("request_id")
         if isinstance(code, bool) or not isinstance(code, int | str):
             code = None
         text = message if isinstance(message, str) and message else (
             f"request failed with HTTP {status}"
         )
         effective = status if not 200 <= status < 300 else _status_from_code(code, status)
-        cls = _error_class(effective, code, text, pricing=pricing)
+        cls = _error_class(effective, code, text, reason=reason, pricing=pricing)
         if cls is SparkRayMissingCapabilityError and capability:
             text = f"{text} (this API key lacks the {capability} permission)"
         return cls(

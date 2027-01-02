@@ -19,11 +19,15 @@ info:
 
     **Two response dialects.**
     - `/v1/*` returns bare JSON objects. Errors are
-      `{"error":{"message","type","code","param":null}}` with the real HTTP status.
+      `{"error":{"message","type","code","param":null}}` with the real HTTP status, plus `error.reason`
+      when causes that share a `type` and `code` have to be told apart. `POST /v1/messages` answers errors
+      in the Anthropic shape `{"type":"error","error":{…},"request_id"}` with the same `code` and `reason`.
     - `/api/v1/*` wraps success and errors in `{"code","msg","data","request_id"}`. The HTTP status
       is always set as well; success is `code: 200` with `msg: "success"` (HTTP 200) or
       `msg: "accepted"` (HTTP 202). An error `data` is absent or `{"reason": "MACHINE_REASON"}`.
       Branch on `code` and `data.reason`, not on `msg`.
+    - `/v1/batches*` is the exception under `/v1`: its results and the refusals of its own rules use this
+      envelope. Authentication, permission and rate limit refusals still use the `/v1` error object there.
 
     **Money and time.** Amounts are decimal USD strings with up to nine fractional digits.
     Pricing is direct pay-as-you-go in USD. Timestamps are RFC 3339 in UTC.
@@ -39,17 +43,32 @@ info:
 
     **Idempotency.** Send `Idempotency-Key` on every task create and retry and reuse the same key for
     every network-level retry of that create. The same key with the same request returns the original
-    task; the same key with a different request answers 409.
+    task; the same key with a different request answers 409. Paid endpoints that document the body field
+    `idempotencyKey` use it when the header is absent.
+
+    **Request size.** A body above the limit of its route answers 413 and nothing is created or charged:
+    4 MiB for `/v1/tasks`, `/v1/videos`, `/v1/batches` and `/api/v1/jobs/*`, 20 MiB for the other compatible
+    endpoints, 2 MiB elsewhere. Do not repeat it unchanged: upload large media and send its `sparkray://`
+    reference.
 
     **Quotes.** `POST /api/v1/jobs/quote` is the pre-spend price signal for generation. A quote is an estimate:
     it reserves nothing, creates nothing and does not fix the price. To guard a create, send the quoted
     `amountUsd` as `expectedCost`; the server rejects the create with 409 if it would reserve more.
+
+    **Price changes.** A create refused because the price rose (`code` 40901, or `error.reason`
+    `PRICE_CHANGED` on `/v1`) is final and was not charged. Quote again, confirm the new amount and create
+    with a new `Idempotency-Key`. Do not resend the old key: it may already be used up, and then it only
+    leads back to the rejected task or to another 409.
 servers:
   - url: https://api.sparkray.ai
     description: Production
 tags:
   - name: Tasks
     description: Asynchronous generation tasks. `/v1/tasks` is the default surface; `/api/v1/jobs` remains available.
+  - name: Batches
+    description: >-
+      Up to 100 generation requests quoted and confirmed together. A batch costs nothing until its rows are
+      confirmed. These routes use the `/api/v1` envelope.
   - name: Models
   - name: Account
   - name: Media
@@ -62,8 +81,13 @@ tags:
     description: >-
       Compatible protocol endpoints under `/v1`. Only the endpoints listed here are registered.
       Request and response bodies follow the respective protocol. Errors produced by SparkRay use the
-      `/v1` error object; an error returned by the model service is relayed in the protocol's own error
-      shape when it has one.
+      `/v1` error object (`/v1/messages`: the Anthropic error shape); an error returned by the model service
+      is relayed in the protocol's own error shape when it has one.
+
+      A busy model answers 429 `rate_limit_exceeded` with `Retry-After`. That is not a limit of your account
+      and you were not charged; if the request had an idempotency key, retry with a new one. Calls with a
+      key that was used before answer 409 `request_already_received` (same request; its output cannot be
+      replayed) or `idempotency_conflict` (different request).
 security:
   - bearerAuth: []
 paths:
@@ -122,15 +146,23 @@ paths:
         A submission whose acceptance could not be confirmed is still answered 202 with state `queued`;
         the task record then shows `errorCode: review_pending`. Keep the ID and keep polling; never resubmit.
 
-        Errors after authentication use `type: api_error`, `code: task_creation_failed` with the real HTTP
-        status (400, 402, 403, 409, 429, 503 …). Only `message` distinguishes the cause; stable messages:
-        `insufficient balance` (402), `… spend cap exceeded` (402), `model not allowed for this API key`
-        (403), `review the updated price` (409), `use a new idempotency key for a different request` (409),
-        `too many active tasks, wait for a running task to finish` (429),
-        `pricing is temporarily unavailable; please retry shortly` (503),
-        `this model is temporarily unavailable; please retry shortly` (503),
-        `choose a public HTTPS URL for the webhook` (400). A body without `model` answers 400
-        `invalid_request_error` / `invalid_request`.
+        Refusals, as HTTP status, `type` / `code` and `reason`:
+
+        - 400 `invalid_request_error` / `invalid_request`: a missing `model` or another invalid value;
+          `UNSUPPORTED_PARAMETER` a parameter this model does not accept; `ASSET_UNAVAILABLE` a referenced
+          upload or asset cannot be used.
+        - 402 `insufficient_quota` / `insufficient_balance` or `spend_cap_exceeded`.
+        - 403 `permission_error` / `model_not_allowed`: this key may not use the model. `permission_error` /
+          `forbidden`: `MODEL_NOT_AVAILABLE` no key of this account can use the model; `IP_NOT_ALLOWED` the
+          client IP is not allowed for this key; without a reason the key lacks the capability.
+        - 404 `invalid_request_error` / `model_not_found`.
+        - 409 `invalid_request_error` / `invalid_request`: `PRICE_CHANGED` the reservation would exceed
+          `expectedCost`, or the price rose during submission; `IDEMPOTENCY_CONFLICT` the key belongs to a
+          different request. Neither is retryable with the same key.
+        - 413 `invalid_request_error` / `payload_too_large`.
+        - 429 `rate_limit_error` / `rate_limit_exceeded` or `concurrency_limit` (too many active tasks).
+        - 500 and 503 `api_error` / `task_creation_failed`, for example while pricing or the model is
+          temporarily unavailable.
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -151,7 +183,9 @@ paths:
         '401': { $ref: '#/components/responses/OpenAIError' }
         '402': { $ref: '#/components/responses/OpenAIError' }
         '403': { $ref: '#/components/responses/OpenAIError' }
+        '404': { $ref: '#/components/responses/OpenAIError' }
         '409': { $ref: '#/components/responses/OpenAIError' }
+        '413': { $ref: '#/components/responses/OpenAIError' }
         '429': { $ref: '#/components/responses/OpenAIError' }
         '500': { $ref: '#/components/responses/OpenAIError' }
         '503': { $ref: '#/components/responses/OpenAIError' }
@@ -203,6 +237,286 @@ paths:
         '429': { $ref: '#/components/responses/OpenAIError' }
         '503': { $ref: '#/components/responses/OpenAIError' }
 
+  # ── Batches (/v1/batches) — envelope dialect ─────────────────────────
+  /v1/batches:
+    get:
+      tags: [Batches]
+      operationId: listBatches
+      summary: List the batches of this key's workspace
+      description: |
+        Needs `read_tasks`. Newest first: `data: {items, hasMore, nextCursor}` (`nextCursor` is `""` on the
+        last page). Items have no rows; read one batch for them.
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 100, default: 30 }
+          description: Page size. Values above 100 are capped at 100; invalid values use the default.
+        - $ref: '#/components/parameters/TaskListCursor'
+      responses:
+        '200':
+          description: One page of batches.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BatchListEnvelope' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/OpenAIError' }
+        '403': { $ref: '#/components/responses/OpenAIError' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/OpenAIError' }
+        '503': { $ref: '#/components/responses/BatchRefusal' }
+    post:
+      tags: [Batches]
+      operationId: createBatch
+      summary: Create a batch and quote its rows
+      description: |
+        Needs `run_models` and an `Idempotency-Key` header. Stores up to 100 rows and quotes each one. Nothing
+        is reserved or charged: confirm the quoted rows to start them. A row that cannot be quoted stays in
+        the batch with state `unavailable` and a `reason`.
+
+        The same key with the same request returns the same batch; with a different request it answers 409
+        `CONFLICT`. Unknown body fields answer 400, so send the notice options only to a server that documents
+        them.
+
+        **Completion notice.** `notifyOnComplete: true` asks for one in-app notice when the whole batch has
+        finished, `emailOnComplete: true` for one email as well. Both are off unless sent. Trust
+        `notifyOnComplete` and `completionNotice` in the response: they say what was accepted.
+
+        Errors: 400 invalid rows or options (`INPUT_INVALID`, `INVALID_PILOT`, `NOTICE_OPTIONS_CONFLICT`);
+        40301 (HTTP 403) a row's model is not allowed for this key; 409 `CONFLICT`; 413 request body too large.
+        The body is limited to 2 MiB; up to 4 MiB the refusal is a 400 instead of a 413.
+      parameters:
+        - $ref: '#/components/parameters/BatchIdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/BatchCreateRequest' }
+      responses:
+        '200':
+          description: The batch with its quoted rows, or the batch this key created earlier.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BatchEnvelope' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/OpenAIError' }
+        '402': { $ref: '#/components/responses/OpenAIError' }
+        '403': { $ref: '#/components/responses/BatchRefusal' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '429': { $ref: '#/components/responses/OpenAIError' }
+        '503': { $ref: '#/components/responses/BatchRefusal' }
+  /v1/batches/{batchId}:
+    get:
+      tags: [Batches]
+      operationId: getBatch
+      summary: Get a batch with its rows
+      description: Needs `read_tasks`. The filters select rows; the counts always cover the whole batch.
+      parameters:
+        - $ref: '#/components/parameters/BatchIdPath'
+        - name: model
+          in: query
+          required: false
+          description: Model IDs, repeated or comma-separated.
+          style: form
+          explode: true
+          schema: { type: array, items: { type: string } }
+        - name: state
+          in: query
+          required: false
+          description: Row states, repeated or comma-separated.
+          style: form
+          explode: true
+          schema: { type: array, items: { type: string } }
+        - name: line
+          in: query
+          required: false
+          description: One row number.
+          schema: { type: integer, minimum: 1 }
+      responses:
+        '200':
+          description: The batch.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BatchEnvelope' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/OpenAIError' }
+        '403': { $ref: '#/components/responses/OpenAIError' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/OpenAIError' }
+        '503': { $ref: '#/components/responses/BatchRefusal' }
+  /v1/batches/{batchId}/quote:
+    post:
+      tags: [Batches]
+      operationId: quoteBatchRows
+      summary: Quote rows again
+      description: |
+        Needs `run_models`. Refreshes the quotes of the selected rows, for example after `QUOTE_EXPIRED` or
+        `PRICE_CHANGED`, or prices the retry of a failed row. Nothing is reserved or charged. A quote is valid
+        for at most 5 minutes (`quoteExpiresAt`). `Idempotency-Key` is optional here.
+
+        Errors: 400 invalid selection; 40301 (HTTP 403) a row's model is not allowed for this key; 404 unknown
+        batch or row; 409 the row is running, or `CONFLICT`, `WAVE_STAGE_CHANGED`, `PILOT_PENDING`; 40901
+        (HTTP 409) `QUOTE_REQUIRED` the row cannot be retried now.
+      parameters:
+        - $ref: '#/components/parameters/BatchIdPath'
+        - $ref: '#/components/parameters/BatchQuoteIdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/BatchRowSelection' }
+      responses:
+        '200':
+          description: The batch with fresh quotes.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BatchEnvelope' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/OpenAIError' }
+        '402': { $ref: '#/components/responses/OpenAIError' }
+        '403': { $ref: '#/components/responses/BatchRefusal' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '429': { $ref: '#/components/responses/OpenAIError' }
+        '503': { $ref: '#/components/responses/BatchRefusal' }
+  /v1/batches/{batchId}/confirm:
+    post:
+      tags: [Batches]
+      operationId: confirmBatchRows
+      summary: Start quoted rows (billable)
+      description: |
+        Needs `run_models` and an `Idempotency-Key` header. Starts up to 50 quoted rows, each as an ordinary
+        task that reserves its own amount. `expectedCost` must equal the row's `quotedUsd`.
+
+        HTTP 200 does not mean that every row started: read each row. A row with a `taskId` was accepted. Rows
+        that were not sent are `unavailable` or `quoted` again with a `reason`, and were not charged. After
+        `PRICE_CHANGED`, `RATE_LIMITED`, `SPEND_CAP_EXCEEDED`, `INSUFFICIENT_BALANCE` or `REVIEW_PENDING` the
+        remaining rows are not sent (`NOT_SENT`).
+
+        The same key with the same rows returns the current batch and never starts a row twice. After a lost
+        response, repeat the call with the same key. To confirm new quotes, use a new key.
+
+        Errors: 400 `QUOTE_REQUIRED` a missing or invalid amount; 40301 (HTTP 403) a row's model is not
+        allowed for this key; 404 unknown batch or row; 40901 (HTTP 409) `QUOTE_REQUIRED` a quote is no longer
+        current, or, in a batch with a pilot, `PRICE_CHANGED`: rows before the refused one may have started, so
+        read the batch before you confirm again; 409 `CONFLICT`, `WAVE_STAGE_CHANGED`, `WAVE_LIMIT`,
+        `PILOT_PENDING`.
+      parameters:
+        - $ref: '#/components/parameters/BatchIdPath'
+        - $ref: '#/components/parameters/BatchIdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/BatchConfirmRequest' }
+      responses:
+        '200':
+          description: The batch after the rows were sent.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BatchEnvelope' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/BatchRefusal' }
+        '402': { $ref: '#/components/responses/OpenAIError' }
+        '403': { $ref: '#/components/responses/BatchRefusal' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '429': { $ref: '#/components/responses/OpenAIError' }
+        '503': { $ref: '#/components/responses/BatchRefusal' }
+  /v1/batches/{batchId}/pause:
+    post:
+      tags: [Batches]
+      operationId: pauseBatchRows
+      summary: Hold back rows that were not sent yet
+      description: |
+        Needs `run_models` and an `Idempotency-Key` header. Releases confirmed rows that have no task yet. A
+        row that already has a task keeps running and keeps its charge; there is no cancel operation.
+      parameters:
+        - $ref: '#/components/parameters/BatchIdPath'
+        - $ref: '#/components/parameters/BatchIdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/BatchRowSelection' }
+      responses:
+        '200':
+          description: The current batch.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BatchEnvelope' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/OpenAIError' }
+        '402': { $ref: '#/components/responses/OpenAIError' }
+        '403': { $ref: '#/components/responses/OpenAIError' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '429': { $ref: '#/components/responses/OpenAIError' }
+        '503': { $ref: '#/components/responses/BatchRefusal' }
+  /v1/batches/{batchId}/rows/{rowId}/retry:
+    post:
+      tags: [Batches]
+      operationId: retryBatchRow
+      summary: Start a failed row again (billable)
+      description: |
+        Needs `run_models` and an `Idempotency-Key` header. Quote the failed row first, then send that quote.
+        Adds a new row with the same `line` and a `parentRowId`, and starts a new paid task for it. The failed
+        row is kept. Read the new row as after a confirm; the errors are the same too.
+      parameters:
+        - $ref: '#/components/parameters/BatchIdPath'
+        - name: rowId
+          in: path
+          required: true
+          schema: { type: string, minLength: 1 }
+        - $ref: '#/components/parameters/BatchIdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/BatchRetryRequest' }
+      responses:
+        '200':
+          description: The batch with the new row.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BatchEnvelope' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/BatchRefusal' }
+        '402': { $ref: '#/components/responses/OpenAIError' }
+        '403': { $ref: '#/components/responses/BatchRefusal' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '429': { $ref: '#/components/responses/OpenAIError' }
+        '503': { $ref: '#/components/responses/BatchRefusal' }
+  /v1/batches/{batchId}/events:
+    get:
+      tags: [Batches]
+      operationId: streamBatchEvents
+      summary: Follow the progress of a batch
+      description: |
+        Needs `read_tasks`. Server-Sent Events: `event: status` with a `BatchProgress` object in `data:`, sent
+        when something changes. The stream ends after `status: completed`. `event: reconnect` asks you to open
+        the stream again. 503 when too many streams are open; fall back to polling `GET /v1/batches/{batchId}`.
+      parameters:
+        - $ref: '#/components/parameters/BatchIdPath'
+      responses:
+        '200':
+          description: Server-Sent Events stream.
+          content:
+            text/event-stream:
+              schema: { type: string }
+        '401': { $ref: '#/components/responses/OpenAIError' }
+        '403': { $ref: '#/components/responses/OpenAIError' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/OpenAIError' }
+        '503': { $ref: '#/components/responses/BatchRefusal' }
+
   # ── Job surface (/api/v1/jobs) — same task records, envelope dialect ──
   /api/v1/jobs/quote:
     post:
@@ -220,8 +534,8 @@ paths:
         unchanged as `expectedCost`.
 
         Errors: 400 for problems with the caller's own parameters (`data.reason` `ASSET_UNAVAILABLE` when a
-        referenced upload or asset cannot be used); 403 model not allowed for this key; 503 pricing is
-        temporarily unavailable (retry later).
+        referenced upload or asset cannot be used); 40301 (HTTP 403) model not allowed for this key; 413
+        request body too large; 503 pricing is temporarily unavailable (retry later).
       requestBody:
         required: true
         content:
@@ -236,6 +550,7 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
         '429': { $ref: '#/components/responses/RateLimited' }
         '503': { $ref: '#/components/responses/Unavailable' }
   /api/v1/jobs/createTask:
@@ -254,10 +569,12 @@ paths:
         A same-key replay of the same request returns the original task the same way (200, or 202 while it
         is still being verified). `estimatedCost` is the amount reserved, not the final charge.
 
-        Error codes: 400 bad request, 40004 unsupported parameter, 40201 insufficient balance,
-        40202 spend cap exceeded, 40301 model not allowed for this key, 40302 client IP not allowed,
-        409 idempotency key reused for a different request, 40901 price changed (the reservation would exceed
-        `expectedCost`), 42901 too many active tasks, 503 temporarily unavailable.
+        Error codes: 400 bad request (`data.reason` `ASSET_UNAVAILABLE` when a referenced upload or asset
+        cannot be used), 40004 unsupported parameter, 40201 insufficient balance, 40202 spend cap exceeded,
+        40301 model not allowed for this key, 40302 client IP not allowed, 40303 model not available on this
+        account, 404 model not found, 409 without a reason: idempotency key reused for a different request,
+        40901 price changed (the reservation would exceed `expectedCost`, or the price rose during
+        submission), 413 request body too large, 42901 too many active tasks, 503 temporarily unavailable.
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -286,7 +603,9 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '402': { $ref: '#/components/responses/PaymentRequired' }
         '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
         '429': { $ref: '#/components/responses/RateLimited' }
         '500': { $ref: '#/components/responses/ServerError' }
         '503': { $ref: '#/components/responses/Unavailable' }
@@ -369,6 +688,7 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
         '429': { $ref: '#/components/responses/RateLimited' }
         '503': { $ref: '#/components/responses/Unavailable' }
   /api/v1/jobs/retry:
@@ -379,7 +699,8 @@ paths:
       description: |
         Needs `run_models`. Creates a NEW task (and a new reservation) from the stored request of a task
         this key created; the source task is not modified. Current pricing and permissions apply.
-        `Idempotency-Key` is optional but strongly recommended (at most 200 characters here).
+        `Idempotency-Key` is optional but strongly recommended (at most 200 characters here); the body field
+        `idempotencyKey` is used when the header is absent.
         When `expectedCost` is sent it must be a positive decimal, otherwise 400 `QUOTE_REQUIRED`.
 
         Errors: 404 unknown source task; 409 `RETRY_UNAVAILABLE` (source being verified, content removed or
@@ -404,6 +725,7 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
         '429': { $ref: '#/components/responses/RateLimited' }
         '500': { $ref: '#/components/responses/ServerError' }
         '503': { $ref: '#/components/responses/Unavailable' }
@@ -418,7 +740,9 @@ paths:
         charge.
 
         A failure before the stream starts is a normal JSON envelope error with the real HTTP status
-        (402, 403, 429, 502, 503 …). Clients must check the status and content type before parsing, raise a
+        (402, 403, 409, 429, 502, 503 …). 409 means the idempotency key was used before: `data.reason`
+        `REQUEST_ALREADY_RECEIVED` for this same request, whose answer cannot be replayed, or no reason for
+        a different request. Clients must check the status and content type before parsing, raise a
         stream error for an `error` object inside a `data:` line, and treat EOF without `[DONE]` as an
         interrupted stream. Never retry a stream automatically: a retry is a second paid request.
       parameters:
@@ -441,6 +765,8 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '402': { $ref: '#/components/responses/PaymentRequired' }
         '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
         '429': { $ref: '#/components/responses/RateLimited' }
         '500': { $ref: '#/components/responses/ServerError' }
         '502': { $ref: '#/components/responses/BadGateway' }
@@ -677,6 +1003,7 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
         '429': { $ref: '#/components/responses/RateLimited' }
         '502': { $ref: '#/components/responses/BadGateway' }
         '503': { $ref: '#/components/responses/Unavailable' }
@@ -705,6 +1032,7 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '410': { $ref: '#/components/responses/Gone' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
         '429': { $ref: '#/components/responses/RateLimited' }
         '503': { $ref: '#/components/responses/Unavailable' }
 
@@ -840,8 +1168,12 @@ paths:
       summary: Enhance a prompt (billable)
       description: |
         Needs `run_models`. Read the anonymous prompt-enhance offer for the maximum reservation.
-        Reuse an Idempotency-Key only for the same rewrite. SDK taskType maps to the JSON field task.
-        Returns the rewritten prompt and billing details synchronously.
+        Reuse an Idempotency-Key only for the same rewrite: the same key with another prompt or setting
+        answers 409 `IDEMPOTENCY_CONFLICT`. This route takes the key from the header only. SDK taskType maps
+        to the JSON field task. Returns the rewritten prompt and billing details synchronously.
+
+        A rewrite that fails is not charged: 400 `CONTENT_REJECTED`, or 503 with `code` 50302 and
+        `ENHANCEMENT_FAILED`.
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -859,6 +1191,8 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '402': { $ref: '#/components/responses/PaymentRequired' }
         '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
         '429': { $ref: '#/components/responses/RateLimited' }
         '503': { $ref: '#/components/responses/Unavailable' }
 
@@ -901,6 +1235,7 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
         '429': { $ref: '#/components/responses/RateLimited' }
     delete:
       tags: [Assets]
@@ -988,6 +1323,9 @@ paths:
         '401': { $ref: '#/components/responses/OpenAIError' }
         '402': { $ref: '#/components/responses/OpenAIError' }
         '403': { $ref: '#/components/responses/OpenAIError' }
+        '404': { $ref: '#/components/responses/OpenAIError' }
+        '409': { $ref: '#/components/responses/OpenAIError' }
+        '413': { $ref: '#/components/responses/OpenAIError' }
         '429': { $ref: '#/components/responses/OpenAIError' }
         '500': { $ref: '#/components/responses/OpenAIError' }
         '502': { $ref: '#/components/responses/OpenAIError' }
@@ -1019,6 +1357,9 @@ paths:
         '401': { $ref: '#/components/responses/OpenAIError' }
         '402': { $ref: '#/components/responses/OpenAIError' }
         '403': { $ref: '#/components/responses/OpenAIError' }
+        '404': { $ref: '#/components/responses/OpenAIError' }
+        '409': { $ref: '#/components/responses/OpenAIError' }
+        '413': { $ref: '#/components/responses/OpenAIError' }
         '429': { $ref: '#/components/responses/OpenAIError' }
         '500': { $ref: '#/components/responses/OpenAIError' }
         '502': { $ref: '#/components/responses/OpenAIError' }
@@ -1033,9 +1374,12 @@ paths:
       summary: Anthropic Messages API on a SparkRay text model
       description: |
         Needs `run_models`. Anthropic Messages request and response format; `stream: true` returns an SSE
-        stream. Send either `Authorization: Bearer` or `x-api-key`. Errors produced by
-        SparkRay (authentication, permissions, balance, rate limit) use the `/v1` error object; errors from
-        the model service are relayed in the shape they arrive in.
+        stream. Send either `Authorization: Bearer` or `x-api-key`. Errors produced by SparkRay use the
+        Anthropic shape with the `error.type` values of that protocol: `authentication_error` (401),
+        `billing_error` (402), `permission_error` (403), `not_found_error` (404), `conflict_error` (409),
+        `request_too_large` (413), `rate_limit_error` (429), `invalid_request_error` (400) and `api_error`.
+        `error.code` and `error.reason` are the same as on the other `/v1` endpoints. Errors from the model
+        service are relayed in the shape they arrive in.
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -1057,6 +1401,9 @@ paths:
         '401': { $ref: '#/components/responses/AnthropicError' }
         '402': { $ref: '#/components/responses/AnthropicError' }
         '403': { $ref: '#/components/responses/AnthropicError' }
+        '404': { $ref: '#/components/responses/AnthropicError' }
+        '409': { $ref: '#/components/responses/AnthropicError' }
+        '413': { $ref: '#/components/responses/AnthropicError' }
         '429': { $ref: '#/components/responses/AnthropicError' }
         '500': { $ref: '#/components/responses/AnthropicError' }
         '502': { $ref: '#/components/responses/AnthropicError' }
@@ -1086,6 +1433,9 @@ paths:
         '401': { $ref: '#/components/responses/OpenAIError' }
         '402': { $ref: '#/components/responses/OpenAIError' }
         '403': { $ref: '#/components/responses/OpenAIError' }
+        '404': { $ref: '#/components/responses/OpenAIError' }
+        '409': { $ref: '#/components/responses/OpenAIError' }
+        '413': { $ref: '#/components/responses/OpenAIError' }
         '429': { $ref: '#/components/responses/OpenAIError' }
         '500': { $ref: '#/components/responses/OpenAIError' }
         '502': { $ref: '#/components/responses/OpenAIError' }
@@ -1115,6 +1465,9 @@ paths:
         '401': { $ref: '#/components/responses/OpenAIError' }
         '402': { $ref: '#/components/responses/OpenAIError' }
         '403': { $ref: '#/components/responses/OpenAIError' }
+        '404': { $ref: '#/components/responses/OpenAIError' }
+        '409': { $ref: '#/components/responses/OpenAIError' }
+        '413': { $ref: '#/components/responses/OpenAIError' }
         '429': { $ref: '#/components/responses/OpenAIError' }
         '500': { $ref: '#/components/responses/OpenAIError' }
         '502': { $ref: '#/components/responses/OpenAIError' }
@@ -1146,6 +1499,9 @@ paths:
         '401': { $ref: '#/components/responses/OpenAIError' }
         '402': { $ref: '#/components/responses/OpenAIError' }
         '403': { $ref: '#/components/responses/OpenAIError' }
+        '404': { $ref: '#/components/responses/OpenAIError' }
+        '409': { $ref: '#/components/responses/OpenAIError' }
+        '413': { $ref: '#/components/responses/OpenAIError' }
         '429': { $ref: '#/components/responses/OpenAIError' }
         '500': { $ref: '#/components/responses/OpenAIError' }
         '502': { $ref: '#/components/responses/OpenAIError' }
@@ -1177,6 +1533,9 @@ paths:
         '401': { $ref: '#/components/responses/OpenAIError' }
         '402': { $ref: '#/components/responses/OpenAIError' }
         '403': { $ref: '#/components/responses/OpenAIError' }
+        '404': { $ref: '#/components/responses/OpenAIError' }
+        '409': { $ref: '#/components/responses/OpenAIError' }
+        '413': { $ref: '#/components/responses/OpenAIError' }
         '429': { $ref: '#/components/responses/OpenAIError' }
         '500': { $ref: '#/components/responses/OpenAIError' }
         '502': { $ref: '#/components/responses/OpenAIError' }
@@ -1189,8 +1548,8 @@ paths:
       description: |
         Needs `run_models`. Creates an ordinary task (same reservation and idempotency rules as
         `POST /v1/tasks`). When the body has an `input` object it is the model input; otherwise the whole
-        body is used as the model input. Errors after authentication use `type: api_error`,
-        `code: video_create_failed` with the real HTTP status.
+        body is used as the model input. Refusals are the same as on `POST /v1/tasks`, with
+        `video_create_failed` in place of `task_creation_failed`.
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -1208,8 +1567,11 @@ paths:
         '401': { $ref: '#/components/responses/OpenAIError' }
         '402': { $ref: '#/components/responses/OpenAIError' }
         '403': { $ref: '#/components/responses/OpenAIError' }
+        '404': { $ref: '#/components/responses/OpenAIError' }
         '409': { $ref: '#/components/responses/OpenAIError' }
+        '413': { $ref: '#/components/responses/OpenAIError' }
         '429': { $ref: '#/components/responses/OpenAIError' }
+        '500': { $ref: '#/components/responses/OpenAIError' }
         '503': { $ref: '#/components/responses/OpenAIError' }
   /v1/videos/{videoId}:
     get:
@@ -1236,7 +1598,8 @@ paths:
       summary: Redirect to the generated video file
       description: |
         Needs `read_tasks`. Redirects (307) to a short-lived URL of the first output. 404 `not_found` for an
-        unknown ID; 409 `not_ready` while there is no available output (not finished, failed, or removed).
+        unknown ID; 409 `not_ready` while there is no available output (not finished, or failed). When the
+        output was removed or has expired, `reason` is `ASSET_UNAVAILABLE`: asking again does not help.
       parameters:
         - $ref: '#/components/parameters/VideoIdPath'
       responses:
@@ -1346,9 +1709,29 @@ components:
       description: >-
         One key per logical create, reused for every network-level retry of that create. The same key with the
         same request returns the original task; with a different request it answers 409. A changed request
-        always needs a new key. At most 255 characters (200 on `POST /api/v1/jobs/retry`). On create the key
-        may also be sent as the body field `idempotencyKey`; the header wins.
+        always needs a new key, and so does a new attempt after a 409 for a changed price. At most 255
+        characters (200 on `POST /api/v1/jobs/retry`). Where the body has an `idempotencyKey` field the key
+        may also be sent there; the header wins.
       schema: { type: string, minLength: 1, maxLength: 255 }
+    BatchIdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: >-
+        One key per logical operation, reused for every network-level retry of it. The same key with the same
+        request returns the current batch; with a different request it answers 409 `CONFLICT`. Batch routes
+        take the key from the header only.
+      schema: { type: string, minLength: 1, maxLength: 200 }
+    BatchQuoteIdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      schema: { type: string, minLength: 1, maxLength: 200 }
+    BatchIdPath:
+      name: batchId
+      in: path
+      required: true
+      schema: { type: string, minLength: 1 }
     TaskIdPath:
       name: taskId
       in: path
@@ -1481,8 +1864,8 @@ components:
   responses:
     BadRequest:
       description: >-
-        Envelope `code` 400 (bad request; `data.reason` may be `INVALID_FILTER`, `ASSET_UNAVAILABLE` or
-        `QUOTE_REQUIRED`) or 40004 (unsupported parameter).
+        Envelope `code` 400 (bad request; see `data.reason`) or 40004 (unsupported parameter). Change the
+        request before sending it again.
       content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } }
     Unauthorized:
       description: Missing, malformed, unknown, revoked or expired API key, or inactive account (`code` 401).
@@ -1494,28 +1877,34 @@ components:
       content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } }
     Forbidden:
       description: >-
-        `code` 403 (this key lacks the capability for the route), 40301 (model not allowed for this key) or
-        40302 (client IP not allowed for this key). Do not suggest topping up.
+        `code` 403 (this key lacks the capability for the route), 40301 (model not allowed for this key),
+        40302 (client IP not allowed for this key), 40303 (model not available on this account, whichever key
+        is used) or 40310 (verify the account's email address first; uploads and imports need it). Do not
+        retry and do not suggest topping up.
       content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } }
     NotFound:
       description: Not found, including a task created by another key (`code` 404).
       content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } }
     Conflict:
       description: >-
-        `code` 409 (`data.reason` `RETRY_UNAVAILABLE`, `RETRY_IN_BATCH`, `LIBRARY_FULL`, `CONFLICT`, or an
-        idempotency key reused for a different request) or 40901 (price changed: the reservation would exceed
-        `expectedCost`). Do not retry automatically.
+        `code` 409 (see `data.reason`; a create without a reason means the idempotency key was reused for a
+        different request) or 40901 (price changed: the reservation would exceed `expectedCost`, or the price
+        rose during submission; nothing was charged). Do not retry automatically. After 40901, quote again,
+        confirm the new amount and use a new idempotency key.
       content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } }
     Gone:
       description: The output or file is no longer available (`code` 410, `data.reason` `ASSET_UNAVAILABLE`).
       content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } }
     PayloadTooLarge:
-      description: Upload or file too large (`code` 413).
+      description: >-
+        Request body, upload or file too large (`code` 413). Nothing was created or charged. Do not repeat the
+        request unchanged.
       content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } }
     RateLimited:
       description: >-
-        `code` 429 (rate limit) or 42901 (too many active tasks; it clears only when a running task finishes, so
-        surface it instead of retrying). `Retry-After` is not guaranteed.
+        `code` 429 (your request rate, or a busy model as the message says) or 42901 (too many active tasks; it
+        clears only when a running task finishes, so surface it instead of retrying). `Retry-After` is not
+        guaranteed.
       content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } }
     ServerError:
       description: Internal failure (`code` 500). Report `request_id`.
@@ -1532,14 +1921,25 @@ components:
       content: { application/json: { schema: { $ref: '#/components/schemas/OpenAIErrorBody' } } }
     AnthropicError:
       description: >-
-        Errors produced by SparkRay use the `/v1` error object; errors from the model service may arrive in the
-        Anthropic `{type:"error",error:{type,message}}` shape.
+        Errors produced by SparkRay use the Anthropic `{type:"error",error:{type,message}}` shape, with
+        SparkRay's `code` and, where needed, `reason` inside `error`. Errors from the model service are relayed
+        and may use the `/v1` error object instead.
       content:
         application/json:
           schema:
-            oneOf:
+            anyOf:
               - $ref: '#/components/schemas/OpenAIErrorBody'
               - $ref: '#/components/schemas/AnthropicErrorBody'
+    BatchRefusal:
+      description: >-
+        A refusal under `/v1/batches*`. Authentication, permission, spend cap and rate limit checks answer with
+        the `/v1` error object before the batch is read; the batch's own rules answer with the envelope.
+      content:
+        application/json:
+          schema:
+            anyOf:
+              - $ref: '#/components/schemas/OpenAIErrorBody'
+              - $ref: '#/components/schemas/ErrorEnvelope'
   schemas:
     EnvelopeBase:
       type: object
@@ -1561,9 +1961,11 @@ components:
                 Business code. Values: 400, 401, 403, 404, 409, 410, 413, 429, 500, 503 (same as the HTTP
                 status) and 40004 unsupported parameter (HTTP 400), 40201 insufficient balance (402),
                 40202 spend cap exceeded (402), 40301 model not allowed for this key (403), 40302 client IP not
-                allowed (403), 40901 price changed (409), 42901 too many active tasks (429). Errors relayed
-                from the model service may carry other codes; fall back to the HTTP status class.
-              examples: [400, 40004, 40201, 40202, 40301, 40302, 40901, 42901]
+                allowed (403), 40303 model not available on this account (403), 40310 email address not verified
+                (403), 40901 price changed (409), 42901 too many active tasks (429), 50302 prompt rewrite failed
+                and not charged (503). Errors relayed from the model service may carry other codes; fall back to
+                the HTTP status class.
+              examples: [400, 40004, 40201, 40202, 40301, 40302, 40303, 40310, 40901, 42901, 50302]
             msg:
               type: string
               description: Human-readable English text. Do not parse it.
@@ -1574,14 +1976,20 @@ components:
               properties:
                 reason:
                   type: string
-                  enum: [ASSET_UNAVAILABLE, CONFLICT, INVALID_FILTER, LIBRARY_FULL, QUOTE_REQUIRED, RETRY_IN_BATCH, RETRY_UNAVAILABLE]
+                  enum: [ASSET_UNAVAILABLE, CONFLICT, CONTENT_REJECTED, ENHANCEMENT_FAILED, ENHANCEMENT_UNAVAILABLE, IDEMPOTENCY_CONFLICT, INPUT_INVALID, INVALID_FILTER, INVALID_PILOT, LIBRARY_FULL, NOTICE_OPTIONS_CONFLICT, PILOT_PENDING, PRICE_CHANGED, QUOTE_REQUIRED, REQUEST_ALREADY_RECEIVED, RETRY_IN_BATCH, RETRY_UNAVAILABLE, WAVE_LIMIT, WAVE_STAGE_CHANGED]
                   description: >-
-                    `INVALID_FILTER` (400) bad time range, filter or cursor. `ASSET_UNAVAILABLE` (400 on quote,
-                    410 on download / assets) a referenced upload, asset or output is not available.
-                    `QUOTE_REQUIRED` (400) retry `expectedCost` is not a positive decimal. `RETRY_UNAVAILABLE`
-                    (409) the source task cannot be retried. `RETRY_IN_BATCH` (409) retry the batch line instead.
-                    `LIBRARY_FULL` (409) the asset library is full. `CONFLICT` (409) the request does not match a
-                    saved operation. Treat unknown values like an absent cause.
+                    `INVALID_FILTER` (400) bad time range, filter or cursor. `ASSET_UNAVAILABLE` (400 on quote
+                    and create, 410 on download / assets) a referenced upload, asset or output is not available.
+                    `QUOTE_REQUIRED` (400) retry or confirm without a valid amount, (409) the confirmed batch
+                    quote is no longer current. `RETRY_UNAVAILABLE` (409) the source task cannot be retried.
+                    `RETRY_IN_BATCH` (409) retry the batch line instead. `LIBRARY_FULL` (409) the asset library
+                    is full. `CONFLICT` (409) the request does not match a saved operation.
+                    `IDEMPOTENCY_CONFLICT` (409) the key belongs to a different request.
+                    `REQUEST_ALREADY_RECEIVED` (409) this streamed request was received before and cannot be
+                    replayed. Prompt rewrites, none charged: `CONTENT_REJECTED` (400), `ENHANCEMENT_FAILED`
+                    (503), `ENHANCEMENT_UNAVAILABLE` (503). Batches: `INPUT_INVALID`, `INVALID_PILOT` and
+                    `NOTICE_OPTIONS_CONFLICT` (400), `PRICE_CHANGED`, `PILOT_PENDING`, `WAVE_LIMIT` and
+                    `WAVE_STAGE_CHANGED` (409). Treat unknown values like an absent cause.
     OpenAIErrorBody:
       type: object
       required: [error]
@@ -1595,25 +2003,40 @@ components:
               type: string
               description: >-
                 `authentication_error` (401), `permission_error` (403), `insufficient_quota` (402),
-                `rate_limit_error` (429), `invalid_request_error` (400 / 404 / 409), `api_error` (any status).
+                `rate_limit_error` (429), `invalid_request_error` (400 / 404 / 409 / 413), `api_error` (5xx).
                 Errors relayed from the model service may use other values.
               examples: [authentication_error, permission_error, insufficient_quota, rate_limit_error, invalid_request_error, api_error]
             code:
               type: string
               description: >-
-                Produced by SparkRay: `invalid_api_key` (401), `unauthorized` (401), `forbidden` (403, missing
-                capability or IP not allowed), `model_not_allowed` (403), `spend_cap_exceeded` (402),
-                `insufficient_balance` (402), `rate_limit_exceeded` (429), `invalid_request` (400),
-                `invalid_body` (400), `task_creation_failed` (status preserved; see `POST /v1/tasks`),
-                `video_create_failed` (status preserved), `not_found` (404), `model_not_found` (404),
-                `not_ready` (409), `purge_failed` (404 / 409 / 503), `unavailable` (503),
-                `service_unavailable` (503), `billing_error`, `upstream_error` (502 or relayed status),
-                `upstream_unavailable` (502), `upstream_read_error` (502), `media_mirror_failed` (502),
-                `invalid_response` (500).
-              examples: [invalid_api_key, forbidden, spend_cap_exceeded, rate_limit_exceeded, invalid_request, task_creation_failed, not_found, model_not_found, purge_failed, unavailable, upstream_error]
+                Produced by SparkRay: `invalid_api_key` (401), `unauthorized` (401), `forbidden` (403, see
+                `reason`), `model_not_allowed` (403, this key), `model_not_available` (403, this account; the
+                task endpoints answer `forbidden` with `MODEL_NOT_AVAILABLE`), `spend_cap_exceeded` (402),
+                `insufficient_balance` (402), `rate_limit_exceeded` (429), `concurrency_limit` (429, too many
+                active tasks), `invalid_request` (400 / 409, see `reason`), `invalid_body` (400),
+                `payload_too_large` (413), `idempotency_conflict` (409), `request_already_received` (409),
+                `task_creation_failed` (5xx; see `POST /v1/tasks`), `video_create_failed` (5xx), `not_found`
+                (404), `model_not_found` (404), `not_ready` (409), `purge_failed` (404 / 409 / 503),
+                `unavailable` (503), `service_unavailable` (503), `execution_unavailable` (502 / 503),
+                `response_unavailable` (502), `review_pending` (503, the outcome is being verified: keep the
+                task ID and do not resend), `billing_error` (503), `execution_error` (relayed status),
+                `upstream_error` (502 or relayed status), `upstream_unavailable` (502), `upstream_read_error`
+                (502), `media_mirror_failed` (502), `invalid_response` (500).
+              examples: [invalid_api_key, forbidden, model_not_available, spend_cap_exceeded, rate_limit_exceeded, concurrency_limit, invalid_request, payload_too_large, idempotency_conflict, request_already_received, task_creation_failed, not_found, model_not_found, purge_failed, unavailable, upstream_error]
             param:
               type: ['null', string]
               description: Always null for errors produced by SparkRay.
+            reason:
+              type: string
+              description: >-
+                Present when the cause shares its `type` and `code` with another one. `PRICE_CHANGED` (409)
+                quote again, confirm the new amount and use a new idempotency key. `IDEMPOTENCY_CONFLICT` (409)
+                the key belongs to a different request. `ASSET_UNAVAILABLE` (400) a referenced upload or asset
+                cannot be used; (409 on video content) the output is gone for good. `UNSUPPORTED_PARAMETER` (400)
+                this model does not accept a parameter. `MODEL_NOT_AVAILABLE` (403) no key of this account can
+                use the model. `IP_NOT_ALLOWED` (403) the client IP is not allowed for this key. Treat unknown
+                values like an absent reason.
+              examples: [PRICE_CHANGED, IDEMPOTENCY_CONFLICT, ASSET_UNAVAILABLE, UNSUPPORTED_PARAMETER, MODEL_NOT_AVAILABLE, IP_NOT_ALLOWED]
     AnthropicErrorBody:
       type: object
       required: [type, error]
@@ -1623,8 +2046,20 @@ components:
           type: object
           required: [type, message]
           properties:
-            type: { type: string }
+            type:
+              type: string
+              examples: [authentication_error, billing_error, permission_error, not_found_error, conflict_error, request_too_large, rate_limit_error, invalid_request_error, api_error]
             message: { type: string }
+            code:
+              type: string
+              description: Same values as `OpenAIErrorBody`. Present on errors produced by SparkRay.
+            reason:
+              type: string
+              description: Same values as `OpenAIErrorBody`.
+            param: { type: ['null', string] }
+        request_id:
+          type: string
+          description: Correlation ID, also sent as `X-SparkRay-Request-Id`.
     USDString:
       type: string
       pattern: '^-?[0-9]+(?:\.[0-9]{1,9})?$'
@@ -1848,6 +2283,10 @@ components:
           type: object
           additionalProperties: true
           description: Chat-completion parameters such as `messages` and `max_tokens`.
+        idempotencyKey:
+          type: string
+          maxLength: 255
+          description: Body fallback for the `Idempotency-Key` header; the header wins.
     TaskActionRequest:
       type: object
       required: [taskId]
@@ -1862,6 +2301,10 @@ components:
           allOf:
             - $ref: '#/components/schemas/USDString'
           description: Optional guard; when sent it must be a positive decimal.
+        idempotencyKey:
+          type: string
+          maxLength: 200
+          description: Body fallback for the `Idempotency-Key` header; the header wins.
     RetryTaskResponse:
       type: object
       required: [taskId, sourceTaskId, state, estimatedCost]
@@ -1921,6 +2364,225 @@ components:
             code: { type: integer, const: 200 }
             msg: { type: string, const: success }
             data: { $ref: '#/components/schemas/APIKeyTaskListResponse' }
+
+    # ── Webhooks ──
+    # ── Batches ──
+    BatchCreateRequest:
+      type: object
+      required: [rows]
+      additionalProperties: false
+      properties:
+        name: { type: string, maxLength: 80, description: Short label. A default name is used when it is absent. }
+        rows:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items: { $ref: '#/components/schemas/BatchRowInput' }
+        notifyOnComplete:
+          type: boolean
+          default: false
+          description: One in-app notice when the whole batch has finished.
+        emailOnComplete:
+          type: boolean
+          default: false
+          description: One email as well; implies `notifyOnComplete`. Needs a verified email address.
+        notify_on_complete: { type: boolean, description: Alias of `notifyOnComplete`. Different values answer 400. }
+        email_on_complete: { type: boolean, description: Alias of `emailOnComplete`. Different values answer 400. }
+        pilotSize:
+          type: integer
+          minimum: 1
+          maximum: 3
+          description: Start with this many rows; the others can be confirmed after the pilot has finished.
+        waveStage: { type: string, enum: [pilot], description: Same as `pilotSize` with its default of up to 3 rows. }
+        projectTag: { type: string, maxLength: 80, description: Project the rows are attributed to. }
+        sourceSavedId: { type: string, maxLength: 128, description: Saved request this batch was made from. }
+    BatchRowInput:
+      type: object
+      required: [model, input]
+      additionalProperties: false
+      properties:
+        line:
+          type: integer
+          minimum: 1
+          maximum: 2147483647
+          description: Your own row number, unique in the batch. Defaults to the position, starting at 1.
+        model: { type: string, minLength: 1, maxLength: 256 }
+        input:
+          type: object
+          additionalProperties: true
+          description: >-
+            Model parameters, at most 64 KiB. Media must be `sparkray://f/…` or `sparkray://a/…` references. An
+            unrecognized field or another media URL answers 400 `INPUT_INVALID`.
+    BatchRowSelection:
+      type: object
+      required: [rowIds]
+      additionalProperties: false
+      properties:
+        rowIds: { type: array, minItems: 1, maxItems: 100, uniqueItems: true, items: { type: string, minLength: 1 } }
+        waveStage: { type: string, enum: [pilot, remaining], description: Only for a batch with a pilot. }
+    BatchConfirmRequest:
+      type: object
+      required: [rows]
+      additionalProperties: false
+      properties:
+        rows:
+          type: array
+          minItems: 1
+          maxItems: 50
+          items: { $ref: '#/components/schemas/BatchRowApproval' }
+        waveStage: { type: string, enum: [pilot, remaining], description: Only for a batch with a pilot. }
+    BatchRowApproval:
+      type: object
+      required: [rowId, quoteRef, expectedCost]
+      additionalProperties: false
+      properties:
+        rowId: { type: string, minLength: 1 }
+        quoteRef: { type: string, minLength: 1, description: '`quoteRef` of the row.' }
+        expectedCost:
+          allOf:
+            - $ref: '#/components/schemas/USDString'
+          description: '`quotedUsd` of the row, unchanged.'
+    BatchRetryRequest:
+      type: object
+      required: [quoteRef, expectedCost]
+      additionalProperties: false
+      properties:
+        quoteRef: { type: string, minLength: 1 }
+        expectedCost: { $ref: '#/components/schemas/USDString' }
+        waveStage: { type: string, enum: [pilot, remaining], description: Only for a batch with a pilot. }
+    BatchSummary:
+      type: object
+      required: [id, name, workspaceId, rowCount, createdAt, updatedAt, submittedCount, settledCount, failedCount, notifyOnComplete, emailOnComplete, completionNotice]
+      properties:
+        id: { type: string, description: 'Batch ID, `batch_…`.' }
+        name: { type: string }
+        workspaceId: { type: string }
+        rowCount: { type: integer, description: 'Rows, including the rows added by retries.' }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+        submittedCount: { type: integer, description: Rows that became a task. }
+        settledCount: { type: integer, description: Tasks with a final charge. }
+        failedCount: { type: integer, description: 'Tasks that ended `failed`, `canceled` or `expired`.' }
+        pilotSize: { type: integer }
+        waveStage: { type: string, enum: [pilot, remaining] }
+        sourceSavedId: { type: string }
+        projectTag: { type: string }
+        notifyOnComplete: { type: boolean, description: An in-app notice was asked for and accepted. }
+        emailOnComplete: { type: boolean, description: An email was asked for and accepted. }
+        completionNotice:
+          oneOf:
+            - $ref: '#/components/schemas/BatchCompletionNotice'
+            - type: 'null'
+          description: Null when no notice was asked for, and for a batch that finished more than 90 days ago.
+    BatchCompletionNotice:
+      type: object
+      required: [state]
+      properties:
+        state:
+          type: string
+          enum: [waiting, sent, expired]
+          description: >-
+            `waiting` the batch has not finished. `sent` the in-app notice is stored. `expired` the batch did not
+            finish within 35 days and no notice was sent.
+        sentAt: { type: string, format: date-time }
+        succeededCount: { type: integer, description: Present with `sentAt`. }
+        failedCount: { type: integer, description: Present with `sentAt`. }
+        emailState:
+          type: string
+          enum: [waiting, sent, unavailable, failed, unconfirmed, limited, not_sent]
+          description: >-
+            Present when an email was asked for. `unavailable` no email can be sent to this account now.
+            `failed` the email was refused. `unconfirmed` it may have arrived and is not sent again. `limited`
+            more than 50 of these emails within a day. `not_sent` the batch expired.
+    Batch:
+      allOf:
+        - $ref: '#/components/schemas/BatchSummary'
+        - type: object
+          required: [rows, serverTime]
+          properties:
+            rows: { type: array, items: { $ref: '#/components/schemas/BatchRow' } }
+            serverTime: { type: string, format: date-time, description: Compare `quoteExpiresAt` with this clock. }
+            pilotSubmittedCount: { type: integer }
+            pilotReady: { type: boolean, description: The pilot has finished and the next rows can be quoted. }
+            pilotSlotsLeft: { type: integer }
+            remainingWaveLimit: { type: integer, description: Most rows per confirm after the pilot. }
+    BatchRow:
+      type: object
+      required: [id, line, model, createdAt, state, inputExpiresAt, settled, canRetry, canConfirm, canPause]
+      properties:
+        id: { type: string, description: 'Row ID, `row_…`.' }
+        line: { type: integer }
+        model: { type: string }
+        createdAt: { type: string, format: date-time }
+        state:
+          type: string
+          enum: [unavailable, quoted, submitting, reviewing, queued, running, succeeded, failed, canceled, expired]
+          description: >-
+            Before a task exists: `unavailable` (see `reason`), `quoted` (can be confirmed) or `submitting`.
+            `reviewing` the submission is being verified: never submit the row again. The other values are the
+            state of its task.
+        reason:
+          type: string
+          description: >-
+            Why the row did not start or is on hold. `QUOTE_REQUIRED`, `QUOTE_EXPIRED`, `PRICE_CHANGED`,
+            `NOT_SENT`: quote again, then confirm with a new key (`NOT_SENT` while `quoted` can be confirmed as
+            it is). `QUOTE_UNAVAILABLE`, `RATE_LIMITED`: quote again later. `INPUT_INVALID`, `INPUT_EXPIRED`,
+            `ASSET_UNAVAILABLE`, `MODEL_UNAVAILABLE`: this row cannot run as it is. `INSUFFICIENT_BALANCE`,
+            `SPEND_CAP_EXCEEDED`: add funds or raise the cap first. `REVIEW_PENDING`: wait. Treat unknown values
+            as a generic cause.
+          examples: [QUOTE_REQUIRED, QUOTE_EXPIRED, QUOTE_UNAVAILABLE, PRICE_CHANGED, NOT_SENT, INPUT_INVALID, INPUT_EXPIRED, ASSET_UNAVAILABLE, MODEL_UNAVAILABLE, RATE_LIMITED, INSUFFICIENT_BALANCE, SPEND_CAP_EXCEEDED, REVIEW_PENDING]
+        inputExpiresAt: { type: string, format: date-time, description: The stored input is removed at this time. }
+        quotedUsd: { type: string, description: Amount to confirm. }
+        quoteRef: { type: string, description: Present while the quote can be used. }
+        quoteExpiresAt: { type: string, format: date-time }
+        submittedAt: { type: string, format: date-time }
+        taskId: { type: string, description: 'Also accepted by `GET /v1/tasks/{taskId}`.' }
+        parentRowId: { type: string, description: The row that this one retries. }
+        sourceTaskId: { type: string }
+        waveStage: { type: string, enum: [pilot, remaining] }
+        reservedUsd: { type: string, description: Amount held for the task. }
+        settled: { type: boolean }
+        finalCharge: { type: string, description: Final charge in USD; present when `settled` is true. }
+        deliveryStatus: { type: string, description: Last webhook delivery of the task. }
+        canRetry: { type: boolean }
+        canConfirm: { type: boolean }
+        canPause: { type: boolean }
+    BatchProgress:
+      type: object
+      required: [id, status, rowCount, submittedCount, settledCount, failedCount, counts]
+      properties:
+        id: { type: string }
+        status: { type: string, enum: [pending, running, completed] }
+        rowCount: { type: integer }
+        submittedCount: { type: integer }
+        settledCount: { type: integer }
+        failedCount: { type: integer }
+        counts: { type: object, additionalProperties: { type: integer }, description: Number of rows per state. }
+    BatchList:
+      type: object
+      required: [items, hasMore, nextCursor]
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/BatchSummary' } }
+        hasMore: { type: boolean }
+        nextCursor: { type: string, description: '`""` when there is no next page.' }
+    BatchEnvelope:
+      allOf:
+        - $ref: '#/components/schemas/EnvelopeBase'
+        - type: object
+          required: [data]
+          properties:
+            code: { type: integer, const: 200 }
+            msg: { type: string, const: success }
+            data: { $ref: '#/components/schemas/Batch' }
+    BatchListEnvelope:
+      allOf:
+        - $ref: '#/components/schemas/EnvelopeBase'
+        - type: object
+          required: [data]
+          properties:
+            code: { type: integer, const: 200 }
+            msg: { type: string, const: success }
+            data: { $ref: '#/components/schemas/BatchList' }
 
     # ── Webhooks ──
     WebhookTaskEvent:
@@ -2510,6 +3172,10 @@ components:
       description: Request body in the protocol's own format; `model` is a SparkRay model ID.
       properties:
         model: { type: string }
+        idempotencyKey:
+          type: string
+          maxLength: 255
+          description: Body fallback for the `Idempotency-Key` header; the header wins.
     CompatibleResponse:
       type: object
       additionalProperties: true
@@ -2541,6 +3207,10 @@ components:
         tools: { type: array, items: { type: object, additionalProperties: true } }
         tool_choice: { oneOf: [{ type: string }, { type: object, additionalProperties: true }] }
         response_format: { type: object, additionalProperties: true }
+        idempotencyKey:
+          type: string
+          maxLength: 255
+          description: Body fallback for the `Idempotency-Key` header; the header wins.
     ChatCompletion:
       type: object
       additionalProperties: true
@@ -2585,6 +3255,10 @@ components:
         instructions: { type: string }
         max_output_tokens: { type: integer }
         stream: { type: boolean, default: false }
+        idempotencyKey:
+          type: string
+          maxLength: 255
+          description: Body fallback for the `Idempotency-Key` header; the header wins.
     ResponseObject:
       type: object
       additionalProperties: true
@@ -2621,6 +3295,10 @@ components:
                   - { type: array, items: { type: object, additionalProperties: true } }
         max_tokens: { type: integer }
         stream: { type: boolean, default: false }
+        idempotencyKey:
+          type: string
+          maxLength: 255
+          description: Body fallback for the `Idempotency-Key` header; the header wins.
     AnthropicMessage:
       type: object
       additionalProperties: true
@@ -2644,6 +3322,10 @@ components:
         model: { type: string }
         prompt: { type: string }
         input: { type: object, additionalProperties: true }
+        idempotencyKey:
+          type: string
+          maxLength: 255
+          description: Body fallback for the `Idempotency-Key` header; the header wins.
     Video:
       type: object
       required: [id, object, model, status, created_at]

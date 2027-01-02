@@ -3,6 +3,7 @@ request ID."""
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import json
 import pathlib
@@ -19,8 +20,10 @@ SPEC.loader.exec_module(m)
 KEY = "sk-sr-test_0000"
 
 
-def unified(status, code, message, error_type="api_error", headers=None):
+def unified(status, code, message, error_type="api_error", headers=None, reason=None):
     body = {"error": {"message": message, "type": error_type, "code": code, "param": None}}
+    if reason:
+        body["error"]["reason"] = reason
     return status, headers or {"X-SparkRay-Request-Id": "req_u"}, json.dumps(body).encode()
 
 
@@ -254,6 +257,145 @@ class JobDialectTests(unittest.TestCase):
         with self.assertRaises(m.SparkRayConnectionError) as raised:
             client.get_balance()
         self.assertEqual(raised.exception.status, 0)
+
+
+def anthropic(status, code, message, error_type, reason=None):
+    error = {"type": error_type, "message": message, "code": code, "param": None}
+    if reason:
+        error["reason"] = reason
+    body = {"type": "error", "error": error, "request_id": "req_a"}
+    return status, {}, json.dumps(body).encode()
+
+
+class RefusalTests(unittest.TestCase):
+    """What the server answers today, through the calls with the most automatic retries."""
+
+    def send(self, client_kind, answers, method, *args, **kwargs):
+        """The error of one paid call and the number of requests it took."""
+        sent = []
+        answers = list(answers)
+
+        def transport(*request):
+            sent.append(request)
+            return answers.pop(0)
+
+        options = {"base_url": "http://127.0.0.1:1", "transport": transport,
+                   "sleep": lambda _: None}
+
+        async def main():
+            async with m.AsyncSparkRayClient(KEY, **options) as client:
+                return await getattr(client, method)(*args, **kwargs)
+
+        with self.assertRaises(m.SparkRayApiError) as raised:
+            if client_kind == "sync":
+                getattr(m.SparkRayClient(KEY, **options), method)(*args, **kwargs)
+            else:
+                asyncio.run(main())
+        return raised.exception, len(sent)
+
+    def assert_final(self, method, args, response, expected, reason, advice):
+        for kind in ("sync", "async"):
+            with self.subTest(client=kind, status=response[0], expected=expected, reason=reason):
+                error, sent = self.send(kind, [response] * 3, method, *args[0], **args[1])
+                self.assertIs(type(error), expected)
+                self.assertEqual(error.reason, reason)
+                self.assertEqual(error.status, response[0])
+                self.assertFalse(m._is_transient(error))
+                self.assertFalse(error.outcome_unknown)
+                self.assertIn(advice, error.recovery)
+                self.assertEqual(sent, 1)
+
+    def test_unified_refusals_are_final(self):
+        bad, denied = "invalid_request_error", "permission_error"
+        # The wording is deliberately not the server's: the reason or the code has to be enough.
+        cases = [
+            (unified(409, "invalid_request", "no", bad, reason="PRICE_CHANGED"),
+             m.SparkRayPriceChangedError, "PRICE_CHANGED", "new Idempotency-Key"),
+            (unified(409, "invalid_request", "no", bad, reason="IDEMPOTENCY_CONFLICT"),
+             m.SparkRayIdempotencyConflictError, "IDEMPOTENCY_CONFLICT", "use a new key"),
+            (unified(409, "idempotency_conflict", "no", bad),
+             m.SparkRayIdempotencyConflictError, None, "use a new key"),
+            (unified(409, "request_already_received", "no", bad),
+             m.SparkRayConflictError, None, ""),
+            (unified(403, "forbidden", "no", denied, reason="MODEL_NOT_AVAILABLE"),
+             m.SparkRayModelUnavailableError, "MODEL_NOT_AVAILABLE", "another model"),
+            (unified(403, "model_not_available", "no", denied),
+             m.SparkRayModelUnavailableError, None, "another model"),
+            (unified(403, "forbidden", "no", denied, reason="IP_NOT_ALLOWED"),
+             m.SparkRayIpNotAllowedError, "IP_NOT_ALLOWED", "IP address"),
+            (unified(403, "model_not_allowed", "no", denied),
+             m.SparkRayModelNotAllowedError, None, "another key"),
+            (unified(403, "forbidden", "no", denied),
+             m.SparkRayMissingCapabilityError, None, "run_models"),
+            (unified(413, "payload_too_large", "no", bad),
+             m.SparkRayInvalidRequestError, None, "sparkray:// reference"),
+            (unified(400, "invalid_request", "no", bad, reason="UNSUPPORTED_PARAMETER"),
+             m.SparkRayInvalidRequestError, "UNSUPPORTED_PARAMETER", "change the parameter"),
+            (unified(400, "invalid_request", "no", bad, reason="ASSET_UNAVAILABLE"),
+             m.SparkRayInvalidRequestError, "ASSET_UNAVAILABLE", ""),
+            (unified(402, "insufficient_balance", "no", "insufficient_quota"),
+             m.SparkRayInsufficientBalanceError, None, "add funds"),
+            (unified(402, "spend_cap_exceeded", "no", "insufficient_quota"),
+             m.SparkRaySpendCapExceededError, None, "raise the cap"),
+            (unified(429, "concurrency_limit", "no", "rate_limit_error"),
+             m.SparkRayConcurrencyLimitError, None, "running task"),
+            # A reason from the future is exposed and decides nothing.
+            (unified(409, "invalid_request", "review the updated price", bad, reason="LATER"),
+             m.SparkRayPriceChangedError, "LATER", "new Idempotency-Key"),
+            # The same refusals in the shape of /v1/messages.
+            (anthropic(403, "forbidden", "no", denied, "IP_NOT_ALLOWED"),
+             m.SparkRayIpNotAllowedError, "IP_NOT_ALLOWED", "IP address"),
+            (anthropic(403, "model_not_available", "no", denied),
+             m.SparkRayModelUnavailableError, None, "another model"),
+            (anthropic(409, "idempotency_conflict", "no", "conflict_error"),
+             m.SparkRayIdempotencyConflictError, None, "use a new key"),
+            (anthropic(413, "payload_too_large", "no", "request_too_large"),
+             m.SparkRayInvalidRequestError, None, "sparkray:// reference"),
+        ]
+        for response, expected, reason, advice in cases:
+            self.assert_final("create_task", ((), {"model": "m/x/y", "expected_cost": "0.05"}),
+                              response, expected, reason, advice)
+        error, _ = self.send("sync", [cases[-1][0]], "create_task", model="m/x/y")
+        self.assertEqual(error.request_id, "req_a")
+
+    def test_job_refusals_are_final(self):
+        cases = [
+            (jobs(409, 40901, "no"), m.SparkRayPriceChangedError, None, "new Idempotency-Key"),
+            (jobs(409, 409, "use a new idempotency key for a different request"),
+             m.SparkRayIdempotencyConflictError, None, "use a new key"),
+            (jobs(409, 409, "no", "IDEMPOTENCY_CONFLICT"),
+             m.SparkRayIdempotencyConflictError, "IDEMPOTENCY_CONFLICT", "use a new key"),
+            (jobs(409, 409, "no", "REQUEST_ALREADY_RECEIVED"),
+             m.SparkRayConflictError, "REQUEST_ALREADY_RECEIVED", ""),
+            (jobs(403, 40303, "no"), m.SparkRayModelUnavailableError, None, "another model"),
+            (jobs(403, 40310, "no"), m.SparkRayEmailNotVerifiedError, None, "email address"),
+            (jobs(403, 40302, "no"), m.SparkRayIpNotAllowedError, None, "IP address"),
+            (jobs(403, 40301, "no"), m.SparkRayModelNotAllowedError, None, "another key"),
+            (jobs(403, 403, "no"), m.SparkRayMissingCapabilityError, None, "run_models"),
+            (jobs(413, 413, "no"), m.SparkRayInvalidRequestError, None, "sparkray:// reference"),
+            (jobs(400, 40004, "no"), m.SparkRayInvalidRequestError, None, "change the parameter"),
+            (jobs(400, 400, "no", "ASSET_UNAVAILABLE"),
+             m.SparkRayInvalidRequestError, "ASSET_UNAVAILABLE", ""),
+            (jobs(402, 40201, "no"), m.SparkRayInsufficientBalanceError, None, "add funds"),
+            (jobs(402, 40202, "no"), m.SparkRaySpendCapExceededError, None, "raise the cap"),
+            (jobs(429, 42901, "no"), m.SparkRayConcurrencyLimitError, None, "running task"),
+        ]
+        for response, expected, reason, advice in cases:
+            self.assert_final("retry_task", (("sr_1",), {"expected_cost": "0.05"}),
+                              response, expected, reason, advice)
+
+    def test_the_request_rate_is_still_retried(self):
+        headers = {"Retry-After": "1"}
+        slow = unified(429, "rate_limit_exceeded", "no", "rate_limit_error", headers)
+        for kind in ("sync", "async"):
+            for answer, method, args in (
+                (slow, "create_task", ((), {"model": "m/x/y"})),
+                (jobs(429, 429, "no", headers=headers), "retry_task", (("sr_1",), {})),
+            ):
+                with self.subTest(client=kind, method=method):
+                    error, sent = self.send(kind, [answer] * 3, method, *args[0], **args[1])
+                    self.assertIs(type(error), m.SparkRayRateLimitError)
+                    self.assertEqual(sent, 3)
 
 
 class HierarchyTests(unittest.TestCase):

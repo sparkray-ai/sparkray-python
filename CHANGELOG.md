@@ -6,11 +6,14 @@
 
 - Every error of a paid create carries `idempotency_key` (also a generated one) and `outcome_unknown`. Once the task exists, every error raised by `run`, including a cancellation and `KeyboardInterrupt`, carries `task_id`.
 - Errors of the paid `enhance_prompt` carry `idempotency_key` and `outcome_unknown`, and say what the same key returns.
-- `run_batch` errors carry `results` and `rows` (one `BatchRow` per row with `status`, `task_id` and `error`). `resume=` takes those rows back, or their `to_dict()` form, and continues without paying again for rows that have a task. `retry_failed=True` creates a new paid task for rows whose task failed, at most one per row and call. Corrected and added rows are found again by their content, also when `resume` has the rows of an older error. A `resume` with a gap, a repeated row or more rows than the batch raises `ValueError` before anything is sent. When a row with no clear answer is sent again and SparkRay refuses it with 400, the row has no task and can be corrected. A 400 from a proxy in between proves nothing and leaves the row `unknown`.
+- `run_batch` errors carry `results` and `rows` (one `BatchRow` per row with `status`, `task_id` and `error`). `resume=` takes those rows back, or their `to_dict()` form, and continues without paying again for rows that have a task. `retry_failed=True` creates a new paid task for rows whose task failed, at most one per row and call. Corrected and added rows are found again by their content, also when `resume` has the rows of an older error. A `resume` with a gap, a repeated row or more rows than the batch raises `ValueError` before anything is sent. When a row with no clear answer is sent again and SparkRay refuses it with 400 or 413, the row has no task and can be corrected. A 400 from a proxy in between proves nothing and leaves the row `unknown`.
 - `SparkRayEmailNotVerifiedError` and `SparkRayModelUnavailableError`, both subclasses of `SparkRayPermissionError`.
+- `reason` on errors of the `/v1` endpoints as well, for example `PRICE_CHANGED`, `IDEMPOTENCY_CONFLICT`, `MODEL_NOT_AVAILABLE`, `IP_NOT_ALLOWED` or `UNSUPPORTED_PARAMETER`. Errors are classified by it first, and answers without one are read as before. `ERROR_REASONS` has the new values.
+- `recovery` of a 413 and of an unsupported parameter says what to change.
 
 ### Changed
 
+- After a price change, `run_batch(resume=...)` creates the row under a new idempotency key, because the refused one may be used up. `rows` already carry the new key.
 - A failed row no longer stops the rest of `run_batch`. Errors that would hit every row still stop new creates. The error of the first failed row is still the one raised, after the other rows are done.
 - Creating a task waits up to 40 seconds by default instead of 30, and `enhance_prompt` up to 50. An explicit `request_timeout_seconds` still applies to every request.
 - `task_id` on a failed create now only names a task that exists. The ID of a task the server refused is no longer reported there.
@@ -19,6 +22,8 @@
 
 - A low balance raises `SparkRayInsufficientBalanceError` again when creating a task: 402 responses are read by their code instead of their wording.
 - An unverified email address and a model the account cannot use are no longer reported as a missing key permission.
+- A price change or a 413 never sets `outcome_unknown`: no task was created, also when an earlier attempt of the same call got no clear answer.
+- An `enhance_prompt` key that belongs to another rewrite raises `SparkRayIdempotencyConflictError` and no longer advises to wait and send it again.
 
 ## 0.2.2 — 2026-12-27
 

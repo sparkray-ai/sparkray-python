@@ -247,7 +247,7 @@ record. `examples/webhook_receiver.py` is a complete standard-library receiver.
 - No usable quote means no task: a missing, empty, zero or malformed amount fails closed, and so
   does a quote that could not be fetched (`SparkRayPricingUnavailableError`).
 - A price change is never accepted for you. Quote again, decide, and create with a new idempotency
-  key (the request changed).
+  key (the old one may be used up).
 - Keep one idempotency key per logical create and reuse it for every resend of that create,
   including after a timeout. A fresh key turns an unknown outcome into a second paid task.
 - Amounts are decimal strings; compare them with `decimal.Decimal` (`parse_usd`), never floats.
@@ -326,7 +326,7 @@ Never ship a key inside a browser, mobile or desktop app; call SparkRay from you
 - **`SparkRayEmailNotVerifiedError`**: verify the account's email address, then upload again.
 - **`SparkRayModelUnavailableError`**: pick another model; no key of this account can run it.
 - **`SparkRayNotFoundError` on a task you know exists**: it was created with a different key.
-- **`SparkRayPriceChangedError`**: quote again and review the new price.
+- **`SparkRayPriceChangedError`**: quote again, review the new price and use a new idempotency key.
 - **`SparkRayConcurrencyLimitError`**: wait for a running task to finish.
 - **`SparkRayWaitTimeoutError`**: the task is still running; call `wait_for_terminal(error.task_id)`.
 - **`ValueError` before any request**: an argument failed a local check (empty ID, non-positive
@@ -384,8 +384,8 @@ except SparkRayError as error:
   still found by its content and not paid for twice, but a failed row that was redone since is
   reported as failed again.
 - `resume` keeps every row that has a task, even after other rows were corrected or appended, and
-  sends a row with no clear answer again exactly as before. If SparkRay refuses that with 400, the
-  row has no task and can be corrected. A 400 from a proxy in between proves nothing and leaves the
+  sends a row with no clear answer again exactly as before. If SparkRay refuses that with 400 or 413,
+  the row has no task and can be corrected. A 400 from a proxy in between proves nothing and leaves the
   row `unknown`. A row that has a task and was changed is refused. To continue in another process,
   save `[row.to_dict() for row in error.rows]` as JSON.
 - `retry_failed=True` creates a new paid task for rows whose task failed, at most one per row and
@@ -393,7 +393,7 @@ except SparkRayError as error:
 - `max_total_cost_usd` bounds the whole batch, including tasks kept from `resume`.
 - Without `resume`, reuse the same rows and `batch_id` on replay. Changing either changes the
   idempotency keys and can pay for finished rows again, and so does replaying without `resume` after
-  rows were corrected with it.
+  rows were corrected with it or continued after a price change.
 - `not_created` means that this call created no task for the row. A row that was refused with 401,
   402, 403 or 429, or never sent, can still have a task from an earlier run whose `rows` were not
   passed. When the call meets a task of such a run, those rows are `unknown` instead. Before you
