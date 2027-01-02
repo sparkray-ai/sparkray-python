@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Every error of a paid create carries `idempotency_key` (also a generated one) and `outcome_unknown`. Once the task exists, every error raised by `run`, including a cancellation and `KeyboardInterrupt`, carries `task_id`.
+- `run_batch` errors carry `results` and `rows` (one `BatchRow` per row with `status`, `task_id` and `error`). `resume=` takes those rows back, or their `to_dict()` form, and continues without paying again for rows that have a task. `retry_failed=True` creates a new paid task for rows whose task failed.
+- `SparkRayEmailNotVerifiedError` and `SparkRayModelUnavailableError`, both subclasses of `SparkRayPermissionError`.
+
+### Changed
+
+- A failed row no longer stops the rest of `run_batch`. Errors that would hit every row still stop new creates. The error of the first failed row is still the one raised, after the other rows are done.
+- Creating a task waits up to 40 seconds by default instead of 30. An explicit `request_timeout_seconds` still applies to every request.
+- `task_id` on a failed create now only names a task that exists. The ID of a task the server refused is no longer reported there.
+
+### Fixed
+
+- A low balance raises `SparkRayInsufficientBalanceError` again when creating a task: 402 responses are read by their code instead of their wording.
+- An unverified email address and a model the account cannot use are no longer reported as a missing key permission.
+
 ## 0.2.2 — 2026-12-27
 
 ### Added

@@ -115,6 +115,51 @@ class UnifiedDialectTests(unittest.TestCase):
                 self.assertEqual(error.status, status)
                 self.assertEqual(error.code, "task_creation_failed")
 
+    def test_402_and_403_are_settled_by_their_code_then_by_the_current_wording(self):
+        low = "Your balance is too low for this request (about $0.05). Add funds and try again."
+        cases = [
+            (402, "insufficient_balance", low, m.SparkRayInsufficientBalanceError),
+            (402, "insufficient_balance", "Your trial bonus does not cover this model.",
+             m.SparkRayInsufficientBalanceError),
+            (402, "insufficient_balance", "spend cap exceeded",
+             m.SparkRayInsufficientBalanceError),
+            (402, "spend_cap_exceeded", "workspace daily limit", m.SparkRaySpendCapExceededError),
+            (403, "model_not_allowed", "not for this key", m.SparkRayModelNotAllowedError),
+            (403, "forbidden", "This model isn't available on this account.",
+             m.SparkRayModelUnavailableError),
+            (403, "forbidden", "client IP not allowed for this API key",
+             m.SparkRayIpNotAllowedError),
+            (403, "forbidden", "operation not available to this API key",
+             m.SparkRayMissingCapabilityError),
+        ]
+        for status, code, message, expected in cases:
+            with self.subTest(code=code, message=message):
+                error = raised_by(unified(status, code, message))
+                self.assertIs(type(error), expected)
+                self.assertEqual("permission" in error.message,
+                                 expected is m.SparkRayMissingCapabilityError)
+
+    def test_402_and_403_are_sent_once(self):
+        for status, code, message in (
+            (402, "insufficient_balance", "Your balance is too low for this request."),
+            (402, "spend_cap_exceeded", "spend cap exceeded"),
+            (403, "forbidden", "This model isn't available on this account."),
+            (403, "forbidden", "operation not available to this API key"),
+        ):
+            with self.subTest(message=message):
+                calls = []
+
+                def transport(*request, calls=calls, answer=(status, code, message)):
+                    calls.append(request)
+                    return unified(*answer)
+
+                client = m.SparkRayClient(KEY, transport=transport, sleep=lambda _: None)
+                with self.assertRaises(m.SparkRayApiError):
+                    client.create_task(model="m/x/y")
+                with self.assertRaises(m.SparkRayApiError):
+                    client.get_task("sr_1")
+                self.assertEqual(len(calls), 2)
+
     def test_a_message_only_refines_its_own_status(self):
         # "insufficient balance" on a 400 is not a balance error.
         error = raised_by(unified(400, "task_creation_failed", "insufficient balance"))
@@ -134,6 +179,8 @@ class JobDialectTests(unittest.TestCase):
             (402, 40202, m.SparkRaySpendCapExceededError),
             (403, 40301, m.SparkRayModelNotAllowedError),
             (403, 40302, m.SparkRayIpNotAllowedError),
+            (403, 40303, m.SparkRayModelUnavailableError),
+            (403, 40310, m.SparkRayEmailNotVerifiedError),
             (409, 40901, m.SparkRayPriceChangedError),
             (429, 42901, m.SparkRayConcurrencyLimitError),
         ]
@@ -219,6 +266,8 @@ class HierarchyTests(unittest.TestCase):
         self.assertTrue(issubclass(m.SparkRayWebhookError, ValueError))
         self.assertTrue(issubclass(m.SparkRayWaitTimeoutError, m.SparkRayTimeoutError))
         self.assertTrue(issubclass(m.SparkRayUploadError, m.SparkRayApiError))
+        self.assertTrue(issubclass(m.SparkRayModelUnavailableError, m.SparkRayPermissionError))
+        self.assertTrue(issubclass(m.SparkRayEmailNotVerifiedError, m.SparkRayPermissionError))
         self.assertTrue(issubclass(m.SparkRayConcurrencyLimitError, m.SparkRayRateLimitError))
         self.assertTrue(issubclass(m.SparkRayPricingUnavailableError, m.SparkRayServerError))
         self.assertTrue(issubclass(m.SparkRayStreamInterruptedError, m.SparkRayStreamError))

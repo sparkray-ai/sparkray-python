@@ -23,6 +23,7 @@ When `client.run()` creates a task, it passes `expected_cost=quote["amountUsd"]`
 
 - Generate one `idempotency_key` (such as a UUIDv4) per logical paid task and keep reusing it across retries or timeouts until the outcome is known.
 - Automatic client retries resend `create_task` only under its idempotency key, so a network retry returns the original task rather than creating a second paid task.
+- A create that fails without a clear answer raises an error with `outcome_unknown=True` and the key it used in `error.idempotency_key`, also when the SDK generated it.
 - If a price changes and you decide to accept the new quote, generate a new idempotency key because the request payload changed.
 - Streams (`client.stream()`) are never retried automatically because re-sending a stream would start a second paid request.
 

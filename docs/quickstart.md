@@ -135,4 +135,12 @@ results = client.run_batch(
 )
 ```
 
-Reuse the same rows and `batch_id` when replaying a batch so idempotency keys remain deterministic.
+One failed row does not stop the others. The error raised at the end carries `results` and `rows` (`status`, `task_id` and `error` per row). Continue with them, correcting the rows that failed if needed:
+
+```python
+results = client.run_batch(
+    rows, max_total_cost_usd="1.25", batch_id="batch-001", resume=error.rows, retry_failed=True
+)
+```
+
+Rows that already have a task keep it and are not paid for again. `retry_failed=True` creates a new paid task for rows whose task failed. Without `resume`, reuse the same rows and `batch_id` when replaying a batch so idempotency keys remain deterministic.

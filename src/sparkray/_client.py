@@ -45,6 +45,7 @@ from collections import deque
 from collections.abc import (
     AsyncIterator,
     Callable,
+    Coroutine,
     Generator,
     Iterable,
     Iterator,
@@ -53,7 +54,7 @@ from collections.abc import (
 )
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor
 from concurrent.futures import wait as wait_futures
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from email.utils import parsedate_to_datetime
@@ -66,6 +67,9 @@ from typing import IO, Any, NotRequired, TypedDict
 API_BASE_URL = "https://api.sparkray.ai"
 JOBS_PREFIX = "/api/v1"
 REQUEST_TIMEOUT_SECONDS = 30.0
+# Creating a task hands it on before answering, and a stalled hand-over is answered after about
+# 28 seconds. 30 would leave almost no margin to receive that answer and the task ID in it.
+CREATE_TIMEOUT_SECONDS = 40.0
 # Sending bytes is not an API call. A large file in 30 seconds would demand an uplink most people
 # do not have, and the failure reads as a network fault when it is really this client hanging up
 # on itself.
@@ -109,6 +113,10 @@ RETRY_BASE_SECONDS = 0.5
 RETRY_CAP_SECONDS = 8.0
 MAX_RETRY_AFTER_SECONDS = 60.0
 RETRYABLE_HTTP = frozenset({429, 500, 502, 503, 504})
+# A create refused with one of these is about that request alone; other rows of a batch go on.
+_ROW_REFUSED_HTTP = frozenset({400, 404, 409, 413, 422})
+# run_batch(retry_failed=True) redoes a failed row under "<key>-r1", "<key>-r2", ... up to this.
+BATCH_REDO_LIMIT = 20
 
 # Permissions an API key can hold. A call the key is not allowed to make answers 403.
 KEY_CAPABILITIES = frozenset({
@@ -212,6 +220,14 @@ RECOVERY_BY_CODE: Mapping[int, str] = {
         "this key may not run that model: allow it for the key in the Console, or use another key"
     ),
     40302: "this key does not accept calls from this IP address: call from an allowed address",
+    40303: (
+        "this model is not available to this account: pick another model. Changing the key or its "
+        "permissions does not help"
+    ),
+    40310: (
+        "the account's email address is not verified: verify it, then send the request again. "
+        "Changing the key or its permissions does not help"
+    ),
     40901: (
         "the price is higher than the expectedCost you sent, and nothing was created: quote again "
         "and review the new price. To accept it, create the task again with the new expectedCost "
@@ -236,7 +252,25 @@ UsdAmount = str | Decimal | int | float
 
 
 class SparkRayError(Exception):
-    """Base class of every error this package raises on purpose."""
+    """Base class of every error this package raises on purpose.
+
+    An error that belongs to a paid create says what is needed to recover without paying twice:
+
+    - ``task_id``: the task exists and is billed normally. Fetch it by this ID; never resubmit.
+    - ``idempotency_key``: the key the create was sent under, including a generated one.
+    - ``outcome_unknown``: the task may or may not exist. Sending the identical request again
+      under ``idempotency_key`` returns the existing task instead of creating a second paid one.
+
+    Errors of ``run_batch`` add ``results`` and ``rows``.
+    """
+
+    task_id: str | None = None
+    idempotency_key: str | None = None
+    outcome_unknown: bool = False
+    #: ``run_batch`` only: one entry per row in manifest order, None where there is no result.
+    results: list[dict[str, Any] | None] | None = None
+    #: ``run_batch`` only: one BatchRow per row. Pass it back as ``resume``.
+    rows: list[BatchRow] | None = None
 
 
 class SparkRayApiError(SparkRayError, RuntimeError):
@@ -283,12 +317,17 @@ class SparkRayApiError(SparkRayError, RuntimeError):
         self.param = param
         #: The key permission this call needs, when the client knows it.
         self.capability = capability
-        #: ``X-SparkRay-Task-Id`` of the failed response, when the server sent one.
+        #: On a create: the task that exists. Elsewhere: ``X-SparkRay-Task-Id`` of the response.
         self.task_id = task_id
 
     @property
     def recovery(self) -> str:
         """What to do about this error, or an empty string when there is nothing specific."""
+        if self.outcome_unknown:
+            return (
+                "the task may exist: send the identical request again with the same "
+                "idempotency_key. An existing task is returned, not charged a second time"
+            )
         if isinstance(self.code, int) and self.code in RECOVERY_BY_CODE:
             return RECOVERY_BY_CODE[self.code]
         return self.default_recovery
@@ -326,7 +365,7 @@ class SparkRaySpendCapExceededError(SparkRayBillingError):
 
 
 class SparkRayPermissionError(SparkRayApiError):
-    """403: the key may not do this."""
+    """403: the key or the account may not do this."""
 
 
 class SparkRayModelNotAllowedError(SparkRayPermissionError):
@@ -339,6 +378,19 @@ class SparkRayIpNotAllowedError(SparkRayPermissionError):
     """403 / 40302: the key does not accept calls from this client IP address."""
 
     default_recovery = RECOVERY_BY_CODE[40302]
+
+
+class SparkRayModelUnavailableError(SparkRayPermissionError):
+    """403 / 40303: this account cannot use this model, whichever key it uses."""
+
+    default_recovery = RECOVERY_BY_CODE[40303]
+
+
+class SparkRayEmailNotVerifiedError(SparkRayPermissionError):
+    """403 / 40310: the account's email address is not verified. Blocks uploads, imports and new
+    keys; running models is not affected."""
+
+    default_recovery = RECOVERY_BY_CODE[40310]
 
 
 class SparkRayMissingCapabilityError(SparkRayPermissionError):
@@ -547,6 +599,8 @@ _CLASS_BY_ENVELOPE_CODE: Mapping[int, type[SparkRayApiError]] = {
     40202: SparkRaySpendCapExceededError,
     40301: SparkRayModelNotAllowedError,
     40302: SparkRayIpNotAllowedError,
+    40303: SparkRayModelUnavailableError,
+    40310: SparkRayEmailNotVerifiedError,
     40901: SparkRayPriceChangedError,
     42901: SparkRayConcurrencyLimitError,
 }
@@ -558,13 +612,21 @@ _CLASS_BY_UNIFIED_CODE: Mapping[str, type[SparkRayApiError]] = {
     "not_found": SparkRayNotFoundError,
     "model_not_found": SparkRayNotFoundError,
 }
-# Stable English messages that refine a status. The unified create endpoint carries no
-# fine-grained code, only the message; each entry applies to its own status only.
+# ``error.code`` values that settle the class of a 402 or 403 whatever the message says: the
+# wording of these messages has changed before.
+_CLASS_BY_STATUS_AND_CODE: Mapping[tuple[int, str], type[SparkRayApiError]] = {
+    (402, "insufficient_balance"): SparkRayInsufficientBalanceError,
+    (402, "spend_cap_exceeded"): SparkRaySpendCapExceededError,
+    (403, "model_not_allowed"): SparkRayModelNotAllowedError,
+}
+# Stable English messages that refine a status, for responses whose code does not (the unified
+# surface answers several kinds of 403 as "forbidden"); each entry applies to its own status only.
 _CLASS_BY_MESSAGE: tuple[tuple[int, str, type[SparkRayApiError]], ...] = (
     (402, "insufficient balance", SparkRayInsufficientBalanceError),
     (402, "spend cap exceeded", SparkRaySpendCapExceededError),
     (403, "model not allowed", SparkRayModelNotAllowedError),
     (403, "ip not allowed", SparkRayIpNotAllowedError),
+    (403, "model isn't available on this account", SparkRayModelUnavailableError),
     (409, "review the updated price", SparkRayPriceChangedError),
     (409, "new idempotency key", SparkRayIdempotencyConflictError),
     (429, "too many active tasks", SparkRayConcurrencyLimitError),
@@ -599,6 +661,8 @@ def _error_class(
 ) -> type[SparkRayApiError]:
     if isinstance(code, int) and not isinstance(code, bool) and code in _CLASS_BY_ENVELOPE_CODE:
         return _CLASS_BY_ENVELOPE_CODE[code]
+    if isinstance(code, str) and (status, code) in _CLASS_BY_STATUS_AND_CODE:
+        return _CLASS_BY_STATUS_AND_CODE[status, code]
     lowered = message.lower()
     for expected_status, fragment, cls in _CLASS_BY_MESSAGE:
         if status == expected_status and fragment in lowered:
@@ -623,6 +687,77 @@ def _is_transient(error: BaseException) -> bool:
     if isinstance(error, SparkRayConnectionError | SparkRayTimeoutError):
         return True
     return isinstance(error, SparkRayApiError) and error.status in RETRYABLE_HTTP
+
+
+# ── Recovering a paid create ──────────────────────────────────────────────
+
+
+class _CreateOutcome:
+    """What is known about one paid create across its attempts.
+
+    An attempt may have created the task from the moment it is sent until a definite answer
+    arrives, and a later definite refusal (a 429, a 401) says nothing about an earlier attempt.
+    """
+
+    def __init__(self) -> None:
+        self.unknown = False
+        self.task_id: str | None = None
+        self._earlier = False
+
+    def sending(self) -> None:
+        self._earlier = self.unknown
+        self.unknown = True
+
+    def answered(self, status: int, headers: Mapping[str, str]) -> None:
+        # Only a 2xx may name the task: the server also sets the header on a 503 that refused the
+        # task and charged nothing.
+        self.task_id = _header(headers, TASK_ID_HEADER) if 200 <= status < 300 else None
+        if 400 <= status < 500 and status != 408:
+            self.unknown = self._earlier
+
+
+def _attach(error: BaseException, advice: str = "", **fields: object) -> None:
+    """Add recovery details to an error without changing what it is.
+
+    The advice extends the message of this package's own errors. Any other exception (a
+    cancellation, KeyboardInterrupt) keeps its arguments and carries the advice as a note.
+    """
+    with contextlib.suppress(AttributeError, TypeError):  # an exception that takes no attributes
+        for name, value in fields.items():
+            setattr(error, name, value)
+    if not advice:
+        return
+    if isinstance(error, SparkRayError) and error.args and isinstance(error.args[0], str):
+        text = f"{error.args[0].rstrip('.')}. {advice}"
+        error.args = (text, *error.args[1:])
+        if isinstance(error, SparkRayApiError):
+            error.message = text
+    else:
+        error.add_note(advice)
+
+
+def _attach_create(error: BaseException, key: str, outcome: _CreateOutcome) -> None:
+    """Details of a create that did not return a task."""
+    if outcome.task_id:
+        _attach_accepted(error, key, outcome.task_id)
+        return
+    advice = (
+        "The task may have been created. Send the identical request again (same input and "
+        f"expected_cost) with idempotency_key={key!r}: an existing task is returned instead of a "
+        "second paid one"
+    ) if outcome.unknown else ""
+    _attach(error, advice, idempotency_key=key, task_id=None, outcome_unknown=outcome.unknown)
+
+
+def _attach_accepted(error: BaseException, key: str | None, task_id: str) -> None:
+    """Details of any error raised once the task exists."""
+    # These two already say what became of the task.
+    told = isinstance(error, SparkRayTaskFailedError | SparkRayWaitTimeoutError)
+    advice = "" if told else (
+        f"Task {task_id} was created and is billed normally. Get its result with "
+        f"wait_for_terminal({task_id!r}); do not submit it again"
+    )
+    _attach(error, advice, idempotency_key=key, task_id=task_id, outcome_unknown=False)
 
 
 # ── Money and the spend guard ─────────────────────────────────────────────
@@ -2249,7 +2384,7 @@ def _drive(steps: Steps, perform: Callable[[Action], Any]) -> dict[str, Any]:
         while True:
             try:
                 result = perform(action)
-            except Exception as error:  # handed to the generator, which decides
+            except BaseException as error:  # handed to the generator, which decides
                 action = steps.throw(error)
             else:
                 action = steps.send(result)
@@ -2263,7 +2398,7 @@ async def _drive_async(steps: Steps, perform: Callable[[Action], Any]) -> dict[s
         while True:
             try:
                 result = await perform(action)
-            except Exception as error:
+            except BaseException as error:
                 action = steps.throw(error)
             else:
                 action = steps.send(result)
@@ -2446,7 +2581,175 @@ class _Core:
         )
         if not wait:
             return created  # type: ignore[no-any-return]
-        return (yield from self._wait_steps(created["taskId"], timeout_seconds, True))
+        task_id: str = created["taskId"]
+        try:
+            return (yield from self._wait_steps(task_id, timeout_seconds, True))
+        except BaseException as error:
+            _attach_accepted(error, key, task_id)
+            raise
+
+    def _batch_prepare_steps(self, job: _BatchJob, retry_failed: bool) -> Steps:
+        """Price a row that needs a create. A row that already has its task is left alone."""
+        row = job.row
+        if row.task_id is not None:
+            if not retry_failed or row.status == "succeeded":
+                return {}
+            if row.status != "failed":
+                task = yield ("get", row.task_id, None)
+                if task.get("state") not in FAILED_STATES:
+                    return {}
+                row.status = "failed"
+            if job.redo >= BATCH_REDO_LIMIT:
+                return {}
+        job.quote = yield ("quote", {"model": job.model, "input_data": job.input})
+        return {}
+
+    def _batch_row_steps(self, job: _BatchJob, retry_failed: bool) -> Steps:
+        """Create one row's task, unless it has one, and wait for it. Keeps ``job.row`` current."""
+        row = job.row
+        if job.check is not None:
+            if row.task_id is not None:
+                job.redo += 1  # a failed task is being redone
+            uncertain = row.status == "unknown"
+            earlier_cost = row.expected_cost if uncertain else None
+            while True:
+                row.task_id = None
+                row.idempotency_key = job.key
+                # An uncertain create is only safe to send again exactly as it was sent.
+                row.expected_cost = earlier_cost or job.check.expected_cost
+                row.worst_case_usd = _usd_text(job.worst_case_usd)
+                try:
+                    created = yield (
+                        "create",
+                        {
+                            "model": job.model,
+                            "input_data": job.input,
+                            "idempotency_key": job.key,
+                            "expected_cost": row.expected_cost,
+                        },
+                    )
+                except BaseException as error:
+                    self._batch_create_failed(row, error, uncertain)
+                    if uncertain and row.status == "unknown":
+                        row.expected_cost = earlier_cost
+                    raise
+                row.task_id = created["taskId"]
+                row.status = "accepted"
+                # A new task is never terminal yet: this is the failed task of an earlier run.
+                # A task created here that fails later is reported, not paid for again.
+                replayed_failure = created.get("state") in FAILED_STATES
+                if not (retry_failed and replayed_failure and job.redo < BATCH_REDO_LIMIT):
+                    break
+                row.status = "failed"
+                job.redo += 1
+                uncertain, earlier_cost = False, None
+        task_id = row.task_id
+        assert task_id is not None
+        try:
+            task = yield from self._wait_steps(task_id, None, True)
+        except BaseException as error:
+            if isinstance(error, SparkRayTaskFailedError):
+                row.status = "failed"
+            _attach_accepted(error, row.idempotency_key, task_id)
+            raise
+        row.status = "succeeded"
+        return task
+
+    @staticmethod
+    def _batch_create_failed(row: BatchRow, error: BaseException, uncertain: bool) -> None:
+        """Record what a failed create means for the row."""
+        if getattr(error, "task_id", None):
+            row.task_id = error.task_id  # type: ignore[attr-defined]
+            row.status = "accepted"
+        elif isinstance(error, SparkRayIdempotencyConflictError):
+            # The key covers this row's content, so only the price can differ: a task exists.
+            row.status = "unknown"
+            row.expected_cost = None
+            _attach(
+                error,
+                "An earlier run of this batch already created a task for this row at another "
+                "price. Do not change batch_id: pass resume= with the rows of that run, or find "
+                "the task with list_tasks",
+                outcome_unknown=True,
+            )
+        elif getattr(error, "outcome_unknown", False) or (
+            # Refused before the earlier create was looked up. A changed price is checked after
+            # it, so that answer proves there is no task.
+            uncertain and not isinstance(error, SparkRayPriceChangedError)
+        ):
+            row.status = "unknown"
+        else:
+            row.status = "not_created"
+
+
+# ── Local batches ─────────────────────────────────────────────────────────
+
+BATCH_ROW_STATUSES = frozenset({"not_created", "unknown", "accepted", "succeeded", "failed"})
+_BATCH_KEY = re.compile(r"(batch-[0-9a-f]{64}-\d+)(?:-r([1-9]\d?))?")
+
+
+@dataclass
+class BatchRow:
+    """What became of one row of ``run_batch``.
+
+    ``status`` is ``not_created`` (no task, nothing charged), ``unknown`` (the create had no clear
+    answer, a task may exist), ``accepted`` (the task exists and had not finished when it was last
+    read), ``succeeded`` or ``failed`` (the task ended ``failed``, ``expired`` or ``canceled``).
+
+    Pass the rows back as ``run_batch(..., resume=error.rows)``. ``to_dict`` gives a JSON-safe
+    form that ``resume`` accepts as well, to continue in another process.
+    """
+
+    index: int
+    status: str
+    idempotency_key: str
+    row_hash: str
+    task_id: str | None = None
+    expected_cost: str | None = None
+    worst_case_usd: str | None = None
+    error: BaseException | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        data = {
+            "index": self.index,
+            "status": self.status,
+            "idempotency_key": self.idempotency_key,
+            "row_hash": self.row_hash,
+            "task_id": self.task_id,
+            "expected_cost": self.expected_cost,
+            "worst_case_usd": self.worst_case_usd,
+            "error": None,
+        }
+        if self.error is not None:
+            data["error"] = {"type": type(self.error).__name__, "message": str(self.error)}
+        return data
+
+
+@dataclass
+class _BatchJob:
+    """One row while the batch runs."""
+
+    row: BatchRow
+    model: str
+    input: dict[str, Any]
+    base_key: str
+    redo: int = 0
+    quote: dict[str, Any] | None = None
+    check: QuoteCheck | None = None
+    result: dict[str, Any] | None = None
+
+    @property
+    def key(self) -> str:
+        return f"{self.base_key}-r{self.redo}" if self.redo else self.base_key
+
+    @property
+    def worst_case_usd(self) -> Decimal:
+        """The most this row can cost: its known task, or the create it still needs."""
+        known = None
+        if self.check is None or self.row.status == "unknown":
+            known = parse_usd(self.row.worst_case_usd)
+        quoted = self.check.worst_case_usd if self.check is not None else None
+        return max(known or Decimal(0), quoted or Decimal(0))
 
 
 def _batch_rows(
@@ -2472,17 +2775,115 @@ def _batch_rows(
     return snapshot
 
 
-def _batch_guard(quotes: list[dict[str, Any]], ceiling: Decimal) -> list[QuoteCheck]:
-    checks = []
-    for quote in quotes:
+def _batch_jobs(
+    snapshot: list[dict[str, Any]], resume: Iterable[BatchRow | Mapping[str, Any]] | None
+) -> list[_BatchJob]:
+    jobs = []
+    for index, row in enumerate(snapshot):
+        content = json.dumps(
+            [row["model"], row["input"]], sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+        )
+        entry = BatchRow(
+            index, "not_created", row["key"], hashlib.sha256(content.encode()).hexdigest()
+        )
+        jobs.append(_BatchJob(entry, row["model"], row["input"], row["key"]))
+    seen: set[int] = set()
+    for item in resume or ():
+        earlier = _batch_earlier_row(item)
+        if earlier.index in seen:
+            raise ValueError(f"resume lists row {earlier.index} twice")
+        seen.add(earlier.index)
+        job = jobs[earlier.index] if earlier.index < len(jobs) else None
+        if job is None or job.row.row_hash != earlier.row_hash:
+            if earlier.status in ("not_created", "failed"):
+                continue  # a corrected row is a new request
+            what = f"task {earlier.task_id}" if earlier.task_id else "a create with no clear answer"
+            raise ValueError(
+                f"row {earlier.index} already has {what} from the earlier run, but its content "
+                "is different now; nothing was created. Put the original row back in its place, "
+                "or leave it out of resume to pay for it again as a new row"
+            )
+        match = _BATCH_KEY.fullmatch(earlier.idempotency_key)
+        assert match is not None
+        job.row, job.base_key, job.redo = earlier, match[1], int(match[2] or 0)
+    return jobs
+
+
+def _batch_earlier_row(item: object) -> BatchRow:
+    """One ``resume`` entry as a fresh BatchRow. Anything incomplete is refused: guessing here
+    could pay for a row twice."""
+    data = item.to_dict() if isinstance(item, BatchRow) else item
+    if not isinstance(data, Mapping):
+        raise ValueError("resume takes the rows of an earlier run_batch error")
+    row = BatchRow(**{
+        name: data.get(name)
+        for name in ("index", "status", "idempotency_key", "row_hash", "task_id",
+                     "expected_cost", "worst_case_usd")
+    })  # type: ignore[arg-type]
+    needs_task = row.status in ("accepted", "succeeded", "failed")
+    if (
+        type(row.index) is not int
+        or row.index < 0
+        or not isinstance(row.status, str)
+        or row.status not in BATCH_ROW_STATUSES
+        or not isinstance(row.row_hash, str)
+        or not isinstance(row.idempotency_key, str)
+        or not _BATCH_KEY.fullmatch(row.idempotency_key)
+        or (needs_task and not (isinstance(row.task_id, str) and row.task_id.strip()))
+        or (not needs_task and row.task_id is not None)
+        or (row.status != "not_created" and parse_usd(row.worst_case_usd) is None)
+        or (row.expected_cost is not None and parse_usd(row.expected_cost) is None)
+    ):
+        raise ValueError(
+            f"resume entry {data.get('index')!r} is incomplete; pass error.rows, or its to_dict() "
+            "form, unchanged"
+        )
+    return row
+
+
+def _batch_guard(jobs: list[_BatchJob], ceiling: Decimal) -> None:
+    """Bound the whole batch, tasks of an earlier run included, before anything is created."""
+    pending = [job for job in jobs if job.quote is not None]
+    if not pending:
+        return  # only reading results that are already paid for
+    for job in pending:
+        quote = job.quote
+        assert quote is not None
         if quote.get("currency", "USD") != "USD":
             raise SparkRayQuoteUnusableError("expected USD quotes")
         if quote.get("maxAmountUsd") not in (None, ""):
             check_quote({"amountUsd": quote["maxAmountUsd"]})
-        checks.append(check_quote(quote))
-    total = sum((item.worst_case_usd for item in checks), Decimal(0))
+        job.check = check_quote(quote)
+    total = sum((job.worst_case_usd for job in jobs), Decimal(0))
     check_quote({"amountUsd": str(total)}, ceiling)
-    return checks
+
+
+def _stops_batch(job: _BatchJob, error: BaseException) -> bool:
+    """Whether to stop creating rows: yes, unless the error is about this row's own content."""
+    if isinstance(error, SparkRayTaskFailedError):
+        return False
+    return not (
+        job.row.task_id is None
+        and isinstance(error, SparkRayApiError)
+        and error.status in _ROW_REFUSED_HTTP
+    )
+
+
+def _attach_batch(error: BaseException, jobs: list[_BatchJob]) -> None:
+    rows = [replace(job.row) for job in jobs]
+    counts = ", ".join(
+        f"{sum(row.status == status for row in rows)} {label}"
+        for status, label in (
+            ("succeeded", "succeeded"), ("failed", "failed"), ("accepted", "still running"),
+            ("unknown", "uncertain"), ("not_created", "not created"),
+        )
+        if any(row.status == status for row in rows)
+    )
+    _attach(error, results=[job.result for job in jobs], rows=rows)
+    error.add_note(
+        f"run_batch: {counts}. Finished results are in error.results. Call run_batch again with "
+        "resume=error.rows to continue without paying again for rows that have a task"
+    )
 
 
 def _download_file(
@@ -2860,9 +3261,9 @@ class SparkRayClient(_Core):
     """Synchronous SparkRay client.
 
     The key comes from ``api_key`` or the ``SPARKRAY_API_KEY`` environment variable. Every
-    request is bounded by ``request_timeout_seconds``; reads, quotes, purges and keyed creates are
-    retried up to ``max_retries`` times on network errors, 429 and 5xx (never streams, never other
-    4xx).
+    request is bounded by ``request_timeout_seconds`` including its retries (default 30 s, and 40 s
+    for creating a task); reads, quotes, purges and keyed creates are retried up to
+    ``max_retries`` times on network errors, 429 and 5xx (never streams, never other 4xx).
     """
 
     assets: SparkRayAssets
@@ -2879,7 +3280,7 @@ class SparkRayClient(_Core):
         monotonic: Callable[[], float] = time.monotonic,
         wall_time: Callable[[], float] = time.time,
         random_value: Callable[[], float] = random.random,
-        request_timeout_seconds: float = REQUEST_TIMEOUT_SECONDS,
+        request_timeout_seconds: float | None = None,
         upload_timeout_seconds: float = UPLOAD_TIMEOUT_SECONDS,
         stream_timeout_seconds: float = STREAM_IDLE_TIMEOUT_SECONDS,
         wait_timeout_seconds: float | None = None,
@@ -2921,7 +3322,11 @@ class SparkRayClient(_Core):
         self.monotonic = monotonic
         self.wall_time = wall_time
         self.random_value = random_value
-        self.request_timeout_seconds = request_timeout_seconds
+        #: None selects the defaults: 30 s, and 40 s for creating a task. A value applies to both.
+        self._default_timeouts = request_timeout_seconds is None
+        self.request_timeout_seconds: float = (
+            REQUEST_TIMEOUT_SECONDS if request_timeout_seconds is None else request_timeout_seconds
+        )
         self.upload_timeout_seconds = upload_timeout_seconds
         self.stream_timeout_seconds = stream_timeout_seconds
         #: None waits until the task's deadlineAt plus a 60 s grace period.
@@ -3023,7 +3428,8 @@ class SparkRayClient(_Core):
         ``idempotency_key`` identifies this logical create; one is generated when omitted, and the
         client's own retries reuse it. Keep it when you resend after an uncertain outcome: the
         same key and request return the original task instead of a second paid one, while the
-        same key with a different request answers 409.
+        same key with a different request answers 409. Every error raised here carries the key that
+        was used as ``idempotency_key``; ``outcome_unknown`` says the task may exist.
 
         ``expected_cost`` (a decimal string, normally a quote's ``amountUsd``) makes the server
         refuse with SparkRayPriceChangedError, creating nothing, when it would reserve more.
@@ -3046,15 +3452,28 @@ class SparkRayClient(_Core):
         hook = webhook_url if webhook_url is not None else callback_url
         if hook is not None:
             body["webhookUrl"] = _require_text(hook, "webhook_url")
-        key = _idempotency_key(idempotency_key)
-        created = self._request(
-            "POST",
-            "/v1/tasks",
-            body=body,
-            headers={"Idempotency-Key": key},
-            capability="run_models",
-        )
-        return _normalize_task(created)
+        return self._create("/v1/tasks", body, _idempotency_key(idempotency_key))
+
+    def _create(self, path: str, body: Mapping[str, Any], key: str) -> dict[str, Any]:
+        """Send one paid create under ``key``; an error says what became of it."""
+        timeout = self.request_timeout_seconds
+        if self._default_timeouts and timeout == REQUEST_TIMEOUT_SECONDS:
+            timeout = CREATE_TIMEOUT_SECONDS
+        outcome = _CreateOutcome()
+        try:
+            created, _ = self._request_with_headers(
+                "POST",
+                path,
+                body=body,
+                headers={"Idempotency-Key": key},
+                timeout_seconds=timeout,
+                capability="run_models",
+                outcome=outcome,
+            )
+            return _normalize_task(created)
+        except BaseException as error:
+            _attach_create(error, key, outcome)
+            raise
 
     def get_task(self, task_id: str, *, timeout_seconds: float | None = None) -> dict[str, Any]:
         """The task record. ``cost`` is the reservation until ``settled`` is true, then the
@@ -3167,14 +3586,9 @@ class SparkRayClient(_Core):
             body["expectedCost"] = (
                 expected_cost if isinstance(expected_cost, str) else _usd_text(amount)
             )
-        retried = self._request(
-            "POST",
-            f"{JOBS_PREFIX}/jobs/retry",
-            body=body,
-            headers={"Idempotency-Key": _idempotency_key(idempotency_key, 200)},
-            capability="run_models",
+        return self._create(
+            f"{JOBS_PREFIX}/jobs/retry", body, _idempotency_key(idempotency_key, 200)
         )
-        return _normalize_task(retried)
 
     def purge_task(self, task_id: str) -> dict[str, Any]:
         """Permanently remove a settled task's inputs and outputs. Billing records stay.
@@ -3238,6 +3652,10 @@ class SparkRayClient(_Core):
            between, SparkRayPriceChangedError is raised and nothing is resubmitted.
         4. With ``wait`` (the default) returns the terminal record, raising SparkRayTaskFailedError
            for a failed task and SparkRayWaitTimeoutError (with ``task_id``) on timeout.
+
+        Once the task exists, every error raised here (a cancellation and KeyboardInterrupt
+        included) carries ``task_id`` and ``idempotency_key``. An error of the create itself
+        carries the key, and ``outcome_unknown`` when the task may exist.
         """
         steps = self._run_steps(
             model=model, input_data=input_data, max_cost_usd=max_cost_usd,
@@ -3248,52 +3666,74 @@ class SparkRayClient(_Core):
 
     def run_batch(
         self, rows: Sequence[Mapping[str, Any]], *, max_total_cost_usd: UsdAmount,
-        concurrency: int = 4, batch_id: str = "",
+        concurrency: int = 4, batch_id: str = "", retry_failed: bool = False,
+        resume: Iterable[BatchRow | Mapping[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
-        """Quote all rows, bound combined exposure, then create and wait in manifest order."""
+        """Quote all rows, bound combined exposure, then create and wait in manifest order.
+
+        A row whose task fails, or whose own request is refused, does not stop the others. An
+        error that would hit every row (401, 402, 403, rate limit, network, 5xx) stops new
+        creates; rows that already have a task are still waited for. Either way the error of the
+        first such row is raised at the end, with ``results`` (one entry per row, None where there
+        is no result) and ``rows`` (one BatchRow per row).
+
+        ``resume`` takes the ``rows`` of that error. Rows that have a task keep it and are only
+        read, also when other rows were corrected or appended; a row with no clear answer is sent
+        again exactly as before. A changed row that already has a task raises ValueError.
+
+        ``retry_failed`` creates a new paid task for rows whose earlier task failed. Without it
+        they report the same failure again. Each row creates at most one new task per call.
+
+        ``max_total_cost_usd`` bounds the whole batch, including tasks kept from ``resume``.
+        """
         ceiling = _positive_usd(max_total_cost_usd, "max_total_cost_usd")
-        snapshot = _batch_rows(rows, concurrency, batch_id)
+        jobs = _batch_jobs(_batch_rows(rows, concurrency, batch_id), resume)
 
-        def quote(row: dict[str, Any]) -> dict[str, Any]:
-            return self.quote_task(model=row["model"], input_data=row["input"])
+        def drive(job: _BatchJob, steps: Steps) -> dict[str, Any]:
+            try:
+                return _drive(steps, self._perform)
+            except BaseException as error:
+                job.row.error = error
+                raise
 
-        def run_row(index: int) -> dict[str, Any]:
-            row = snapshot[index]
-            task = self.create_task(
-                model=row["model"], input_data=row["input"], idempotency_key=row["key"],
-                expected_cost=checks[index].expected_cost,
-            )
-            return self.wait_for_terminal(task["taskId"], raise_on_failure=True)
+        def prepare(job: _BatchJob) -> None:
+            drive(job, self._batch_prepare_steps(job, retry_failed))
 
-        results: list[dict[str, Any] | None] = [None] * len(snapshot)
-        with ThreadPoolExecutor(max_workers=concurrency) as pool:
-            checks = _batch_guard(list(pool.map(quote, snapshot)), ceiling)
-            pending: dict[Future[dict[str, Any]], int] = {}
-            next_index = 0
-            first_error: tuple[int, BaseException] | None = None
-            while next_index < len(snapshot) and len(pending) < concurrency:
-                pending[pool.submit(run_row, next_index)] = next_index
-                next_index += 1
-            while pending:
-                done, _ = wait_futures(pending.keys(), return_when=FIRST_COMPLETED)
-                # Inspect every completed future in this batch before submitting any new paid row.
-                for future in done:
-                    idx = pending.pop(future)
-                    try:
-                        results[idx] = future.result()
-                    except BaseException as error:
+        def run_row(job: _BatchJob) -> None:
+            job.result = drive(job, self._batch_row_steps(job, retry_failed))
+
+        try:
+            with ThreadPoolExecutor(max_workers=concurrency) as pool:
+                list(pool.map(prepare, jobs))
+                _batch_guard(jobs, ceiling)
+                pending: dict[Future[None], int] = {}
+                next_index = 0
+                first_error: tuple[int, BaseException] | None = None
+                stopped = False
+                while next_index < len(jobs) and len(pending) < concurrency:
+                    pending[pool.submit(run_row, jobs[next_index])] = next_index
+                    next_index += 1
+                while pending:
+                    done, _ = wait_futures(pending.keys(), return_when=FIRST_COMPLETED)
+                    # Inspect every completed future in this batch before submitting any new paid
+                    # row.
+                    for future in done:
+                        idx = pending.pop(future)
+                        error = future.exception()
+                        if error is None:
+                            continue
+                        stopped = stopped or _stops_batch(jobs[idx], error)
                         if first_error is None or idx < first_error[0]:
                             first_error = (idx, error)
-                while (
-                    first_error is None
-                    and next_index < len(snapshot)
-                    and len(pending) < concurrency
-                ):
-                    pending[pool.submit(run_row, next_index)] = next_index
-                    next_index += 1
-            if first_error is not None:
-                raise first_error[1]
-        return [item for item in results if item is not None]
+                    while not stopped and next_index < len(jobs) and len(pending) < concurrency:
+                        pending[pool.submit(run_row, jobs[next_index])] = next_index
+                        next_index += 1
+                if first_error is not None:
+                    raise first_error[1]
+        except BaseException as error:
+            _attach_batch(error, jobs)
+            raise
+        return [job.result for job in jobs if job.result is not None]
 
     def download_outputs(
         self, task: Mapping[str, Any], directory: str | os.PathLike[str],
@@ -3323,11 +3763,13 @@ class SparkRayClient(_Core):
 
     def runBatch(
         self, rows: Sequence[Mapping[str, Any]], *, maxTotalCostUsd: UsdAmount,
-        concurrency: int = 4, batchId: str = "",
+        concurrency: int = 4, batchId: str = "", retryFailed: bool = False,
+        resume: Iterable[BatchRow | Mapping[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
         """Equivalent to run_batch with the TypeScript option names."""
         return self.run_batch(
             rows, max_total_cost_usd=maxTotalCostUsd, concurrency=concurrency, batch_id=batchId,
+            retry_failed=retryFailed, resume=resume,
         )
 
     downloadOutputs = download_outputs
@@ -3762,11 +4204,13 @@ class SparkRayClient(_Core):
         retryable: bool = True,
         capability: str | None = None,
         pricing: bool = False,
+        outcome: _CreateOutcome | None = None,
     ) -> tuple[Any, Mapping[str, str]]:
         """Send one logical request, retrying transient failures within one timeout budget.
 
         ``/v1/...`` paths answer bare JSON; ``/api/v1/...`` paths answer an envelope whose
         ``data`` is returned. Both error dialects become typed SparkRayApiError subclasses.
+        ``outcome`` follows a paid create across its attempts.
         """
         request_headers = {
             "Accept": "application/json",
@@ -3791,6 +4235,8 @@ class SparkRayClient(_Core):
             if remaining <= 0:
                 raise SparkRayTimeoutError(f"request exceeded the local {timeout}s timeout")
             failure: SparkRayError
+            if outcome is not None:
+                outcome.sending()
             try:
                 if self._pool is not None and self.transport == self._pool.request:
                     status, response_headers, raw = self._pool.request(
@@ -3814,6 +4260,12 @@ class SparkRayClient(_Core):
                 failure.__cause__ = error
             else:
                 payload = _decode_json(raw)
+                if outcome is not None:
+                    answer = status
+                    if enveloped and 200 <= status < 300 and isinstance(payload, Mapping):
+                        # A failure envelope on HTTP 200: its business code is the answer.
+                        answer = _status_from_code(payload.get("code"), status)
+                    outcome.answered(answer, response_headers)
                 if 200 <= status < 300:
                     if payload is _INVALID:
                         raise SparkRayApiError(
@@ -3893,7 +4345,7 @@ class AsyncSparkRayClient(_Core):
         monotonic: Callable[[], float] = time.monotonic,
         wall_time: Callable[[], float] = time.time,
         random_value: Callable[[], float] = random.random,
-        request_timeout_seconds: float = REQUEST_TIMEOUT_SECONDS,
+        request_timeout_seconds: float | None = None,
         upload_timeout_seconds: float = UPLOAD_TIMEOUT_SECONDS,
         stream_timeout_seconds: float = STREAM_IDLE_TIMEOUT_SECONDS,
         wait_timeout_seconds: float | None = None,
@@ -3923,7 +4375,7 @@ class AsyncSparkRayClient(_Core):
         self.monotonic = monotonic
         self.wall_time = wall_time
         self.random_value = random_value
-        self.request_timeout_seconds = request_timeout_seconds
+        self.request_timeout_seconds = self._sync.request_timeout_seconds
         self.wait_timeout_seconds = wait_timeout_seconds
         self._executor = ThreadPoolExecutor(
             max_workers=max_workers, thread_name_prefix="sparkray-async"
@@ -4005,11 +4457,24 @@ class AsyncSparkRayClient(_Core):
         webhook_url: str | None = None,
         callback_url: str | None = None,
     ) -> dict[str, Any]:
-        return await self._to_thread(
-            self._sync.create_task,
-            model=model, input_data=input_data, idempotency_key=idempotency_key,
+        key = _idempotency_key(idempotency_key)
+        return await self._create(
+            key, self._sync.create_task,
+            model=model, input_data=input_data, idempotency_key=key,
             expected_cost=expected_cost, webhook_url=webhook_url, callback_url=callback_url,
         )
+
+    async def _create(
+        self, key: str, create: Callable[..., dict[str, Any]], /, *args: Any, **kwargs: Any
+    ) -> dict[str, Any]:
+        try:
+            return await self._to_thread(create, *args, **kwargs)  # type: ignore[no-any-return]
+        except asyncio.CancelledError as error:
+            # The worker thread is not interrupted: the request may still go through.
+            outcome = _CreateOutcome()
+            outcome.sending()
+            _attach_create(error, key, outcome)
+            raise
 
     async def get_task(
         self, task_id: str, *, timeout_seconds: float | None = None
@@ -4084,8 +4549,9 @@ class AsyncSparkRayClient(_Core):
         *,
         expected_cost: str | Decimal | None = None,
     ) -> dict[str, Any]:
-        return await self._to_thread(
-            self._sync.retry_task, task_id, idempotency_key, expected_cost=expected_cost
+        key = _idempotency_key(idempotency_key, 200)
+        return await self._create(
+            key, self._sync.retry_task, task_id, key, expected_cost=expected_cost
         )
 
     async def purge_task(self, task_id: str) -> dict[str, Any]:
@@ -4130,69 +4596,63 @@ class AsyncSparkRayClient(_Core):
 
     async def run_batch(
         self, rows: Sequence[Mapping[str, Any]], *, max_total_cost_usd: UsdAmount,
-        concurrency: int = 4, batch_id: str = "",
+        concurrency: int = 4, batch_id: str = "", retry_failed: bool = False,
+        resume: Iterable[BatchRow | Mapping[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
-        """Async batch with a sliding concurrency pool. A cancelled quote stage cannot continue."""
+        """Async batch with a sliding concurrency pool. A cancelled quote stage cannot continue.
+
+        Same rules as ``SparkRayClient.run_batch``; a CancelledError carries ``rows`` as well.
+        """
         ceiling = _positive_usd(max_total_cost_usd, "max_total_cost_usd")
-        snapshot = _batch_rows(rows, concurrency, batch_id)
-        worker_count = min(concurrency, len(snapshot))
+        jobs = _batch_jobs(_batch_rows(rows, concurrency, batch_id), resume)
+        errors: list[tuple[int, BaseException]] = []
+        stopped = False
 
-        quotes: list[dict[str, Any] | None] = [None] * len(snapshot)
-        quote_indices = iter(range(len(snapshot)))
-        quote_errors: list[tuple[int, BaseException]] = []
+        async def prepare(job: _BatchJob) -> None:
+            await _drive_async(self._batch_prepare_steps(job, retry_failed), self._perform)
 
-        async def quote_worker() -> None:
-            while not quote_errors:
-                try:
-                    idx = next(quote_indices)
-                except StopIteration:
-                    return
-                row = snapshot[idx]
-                try:
-                    quotes[idx] = await self.quote_task(
-                        model=row["model"], input_data=row["input"]
-                    )
-                except asyncio.CancelledError:
-                    raise
-                except BaseException as error:
-                    quote_errors.append((idx, error))
-                    return
-
-        await asyncio.gather(*(quote_worker() for _ in range(worker_count)))
-        if quote_errors:
-            raise min(quote_errors, key=lambda pair: pair[0])[1]
-        checks = _batch_guard([item for item in quotes if item is not None], ceiling)
-
-        async def run_row(index: int) -> dict[str, Any]:
-            row = snapshot[index]
-            task = await self.create_task(
-                model=row["model"], input_data=row["input"], idempotency_key=row["key"],
-                expected_cost=checks[index].expected_cost,
+        async def run_row(job: _BatchJob) -> None:
+            job.result = await _drive_async(
+                self._batch_row_steps(job, retry_failed), self._perform
             )
-            return await self.wait_for_terminal(task["taskId"], raise_on_failure=True)
 
-        results: list[dict[str, Any] | None] = [None] * len(snapshot)
-        run_indices = iter(range(len(snapshot)))
-        run_errors: list[tuple[int, BaseException]] = []
-
-        async def run_worker() -> None:
-            while not run_errors:
-                try:
-                    idx = next(run_indices)
-                except StopIteration:
+        async def work(
+            remaining: Iterator[int],
+            step: Callable[[_BatchJob], Coroutine[Any, Any, None]],
+            stops: Callable[[_BatchJob, BaseException], bool],
+        ) -> None:
+            nonlocal stopped
+            while not stopped:
+                idx = next(remaining, None)
+                if idx is None:
                     return
                 try:
-                    results[idx] = await run_row(idx)
-                except asyncio.CancelledError:
-                    raise
+                    await step(jobs[idx])
                 except BaseException as error:
-                    run_errors.append((idx, error))
-                    return
+                    jobs[idx].row.error = error
+                    if isinstance(error, asyncio.CancelledError):
+                        raise
+                    errors.append((idx, error))
+                    stopped = stopped or stops(jobs[idx], error)
 
-        await asyncio.gather(*(run_worker() for _ in range(worker_count)))
-        if run_errors:
-            raise min(run_errors, key=lambda pair: pair[0])[1]
-        return [item for item in results if item is not None]
+        async def run_all(
+            step: Callable[[_BatchJob], Coroutine[Any, Any, None]],
+            stops: Callable[[_BatchJob, BaseException], bool],
+        ) -> None:
+            remaining = iter(range(len(jobs)))
+            workers = min(concurrency, len(jobs))
+            await asyncio.gather(*(work(remaining, step, stops) for _ in range(workers)))
+            if errors:
+                raise min(errors, key=lambda pair: pair[0])[1]
+
+        try:
+            await run_all(prepare, lambda job, error: True)
+            _batch_guard(jobs, ceiling)
+            await run_all(run_row, _stops_batch)
+        except BaseException as error:
+            _attach_batch(error, jobs)
+            raise
+        return [job.result for job in jobs if job.result is not None]
 
     async def download_outputs(
         self, task: Mapping[str, Any], directory: str | os.PathLike[str],
@@ -4201,11 +4661,13 @@ class AsyncSparkRayClient(_Core):
 
     async def runBatch(
         self, rows: Sequence[Mapping[str, Any]], *, maxTotalCostUsd: UsdAmount,
-        concurrency: int = 4, batchId: str = "",
+        concurrency: int = 4, batchId: str = "", retryFailed: bool = False,
+        resume: Iterable[BatchRow | Mapping[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
         """Equivalent to run_batch with the TypeScript option names."""
         return await self.run_batch(
             rows, max_total_cost_usd=maxTotalCostUsd, concurrency=concurrency, batch_id=batchId,
+            retry_failed=retryFailed, resume=resume,
         )
 
     downloadOutputs = download_outputs

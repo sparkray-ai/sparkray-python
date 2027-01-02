@@ -160,10 +160,21 @@ except SparkRayWaitTimeoutError as error:
     task = client.wait_for_terminal(error.task_id)
 ```
 
+Every error of a paid create also says how to recover without paying twice:
+
+- `error.task_id`: the task exists and is billed normally. Fetch it with `wait_for_terminal`; never
+  resubmit. Once `run` has created the task, every error carries it, including a lost permission, a
+  network failure, a cancellation and `KeyboardInterrupt`.
+- `error.idempotency_key`: the key the create was sent under, including a generated one.
+- `error.outcome_unknown`: no clear answer came back, so the task may exist. Send the identical
+  request again (same input and `expected_cost`) under `error.idempotency_key`: an existing task is
+  returned instead of a second paid one.
+
 | Class | When |
 | --- | --- |
 | `SparkRayAuthenticationError` | 401: missing, unknown, revoked or expired key |
 | `SparkRayMissingCapabilityError`, `SparkRayModelNotAllowedError`, `SparkRayIpNotAllowedError` | 403: the key lacks a permission, may not run that model, or does not accept this IP |
+| `SparkRayModelUnavailableError`, `SparkRayEmailNotVerifiedError` | 403: this account cannot use that model, or must verify its email before uploading or importing. Changing the key does not help |
 | `SparkRayInsufficientBalanceError`, `SparkRaySpendCapExceededError` | 402 |
 | `SparkRayNotFoundError` | 404, including a task created by another key |
 | `SparkRayPriceChangedError`, `SparkRayIdempotencyConflictError`, `SparkRayConflictError` | 409 |
@@ -180,7 +191,8 @@ except SparkRayWaitTimeoutError as error:
 Automatic retries are bounded (2 by default, `max_retries=`), with exponential backoff and jitter.
 Reads, quotes, purges and creates are retried on network errors, 429 and 5xx; other 4xx never are.
 A create is retried only under its idempotency key, so a retry returns the original task instead of
-a second one. A `Retry-After` is honoured; one longer than 60 seconds is raised instead of slept
+a second one. A request and its retries share 30 seconds, or 40 when creating a task;
+`request_timeout_seconds=` replaces both. A `Retry-After` is honoured; one longer than 60 seconds is raised instead of slept
 through. Too many active tasks is raised at once: it clears when a running task finishes. Streams
 are never retried, because a retry is a second paid request.
 
@@ -302,6 +314,8 @@ Never ship a key inside a browser, mobile or desktop app; call SparkRay from you
 - **`SparkRayAuthenticationError`**: `SPARKRAY_API_KEY` is missing, mistyped, revoked or expired.
 - **`SparkRayMissingCapabilityError`**: the key lacks the permission named in the message; grant it
   in the Console. Adding funds does not help.
+- **`SparkRayEmailNotVerifiedError`**: verify the account's email address, then upload again.
+- **`SparkRayModelUnavailableError`**: pick another model; no key of this account can run it.
 - **`SparkRayNotFoundError` on a task you know exists**: it was created with a different key.
 - **`SparkRayPriceChangedError`**: quote again and review the new price.
 - **`SparkRayConcurrencyLimitError`**: wait for a running task to finish.
@@ -329,6 +343,39 @@ Also available in [TypeScript](https://github.com/sparkray-ai/sparkray-sdk) · *
 
 Use `client.run_batch([{"model": model, "input": params}], max_total_cost_usd="1.25", concurrency=4)`
 to quote every row and check the combined worst case before any paid create. Results follow
-manifest order. Reuse the same rows and `batch_id` on replay. Changing either changes the
-idempotency keys and can create new paid tasks. Use `client.download_outputs(task, "out")`
-to save available files without overwriting existing ones. Await both calls on the async client.
+manifest order.
+
+A row whose task fails, or whose own request is refused, does not stop the others. An error that
+would hit every row (401, 402, 403, rate limit, network, 5xx) stops new creates, while rows already
+accepted are finished. The error of the first failed row is raised at the end. It carries `results`
+(one entry per row, `None` where there is no result) and `rows`, with each row's `status`, `task_id`
+and `error`. Pass `rows` back as `resume` to continue:
+
+```python
+from sparkray import SparkRayError
+
+rows = [{"model": MODEL, "input": {"prompt": text}} for text in ("a lighthouse", "a harbour")]
+try:
+    tasks = client.run_batch(rows, max_total_cost_usd="1.25", batch_id="set-1")
+except SparkRayError as error:
+    if error.rows is None:
+        raise
+    for row in error.rows:
+        print(row.index, row.status, row.task_id, row.error)
+    # Correct the rows that failed here; the others keep the tasks they already have.
+    tasks = client.run_batch(
+        rows, max_total_cost_usd="1.25", batch_id="set-1", resume=error.rows, retry_failed=True
+    )
+```
+
+- `resume` keeps every row that has a task, even after other rows were corrected or appended, and
+  sends a row with no clear answer again exactly as before. A row that has a task and was changed is
+  refused. To continue in another process, save `[row.to_dict() for row in error.rows]` as JSON.
+- `retry_failed=True` creates a new paid task for rows whose task failed, at most one per row and
+  call. Without it they report the same failure again.
+- `max_total_cost_usd` bounds the whole batch, including tasks kept from `resume`.
+- Without `resume`, reuse the same rows and `batch_id` on replay. Changing either changes the
+  idempotency keys and can pay for finished rows again.
+
+Use `client.download_outputs(task, "out")` to save available files without overwriting existing
+ones. Await both calls on the async client.

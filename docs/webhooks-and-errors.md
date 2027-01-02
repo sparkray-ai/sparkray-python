@@ -47,6 +47,8 @@ All API errors subclass `SparkRayApiError` and expose `status`, `code`, `type`, 
 | `SparkRayMissingCapabilityError` | HTTP 403 — API key lacks the required permission |
 | `SparkRayModelNotAllowedError` | HTTP 403 — API key is not permitted to invoke the target model |
 | `SparkRayIpNotAllowedError` | HTTP 403 — request source IP is not in the key's allowlist |
+| `SparkRayModelUnavailableError` | HTTP 403 — this account cannot use the target model, whichever key it uses |
+| `SparkRayEmailNotVerifiedError` | HTTP 403 — the account's email address must be verified before uploads and imports |
 | `SparkRayInsufficientBalanceError` | HTTP 402 — insufficient available USD balance |
 | `SparkRaySpendCapExceededError` | HTTP 402 — key or account spend cap reached |
 | `SparkRayNotFoundError` | HTTP 404 — resource not found, or task created by a different key |
@@ -65,9 +67,22 @@ All API errors subclass `SparkRayApiError` and expose `status`, `code`, `type`, 
 | `SparkRayStreamError` / `SparkRayStreamInterruptedError` | Stream terminated with an error after starting |
 | `SparkRayWebhookError` | Webhook signature, timestamp, or payload check failed (`error.reason`) |
 
+## Recovering a paid create
+
+Errors raised by `create_task`, `retry_task`, `run` and `run_batch` carry what is needed to recover without paying twice:
+
+| Attribute | Meaning |
+| --- | --- |
+| `task_id` | The task exists and is billed normally. Fetch it with `wait_for_terminal(error.task_id)`; never resubmit. |
+| `idempotency_key` | The key the create was sent under, including a generated one. |
+| `outcome_unknown` | `True` when no clear answer came back and the task may exist. Send the identical request again under `idempotency_key`; an existing task is returned instead of a second paid one. |
+
+Cancellations (`asyncio.CancelledError`) and `KeyboardInterrupt` pass through unchanged and carry the same attributes.
+
 ## Automatic retry policy
 
 - Bounded to `max_retries=2` by default with exponential backoff and jitter.
+- A request and its retries share 30 seconds, or 40 when creating a task; `request_timeout_seconds` replaces both.
 - Retries network errors, HTTP 429, and HTTP 5xx for reads, quotes, purges, and idempotency-keyed creates; other 4xx responses are never retried.
 - Honors `Retry-After` up to 60 seconds; longer delays raise immediately so callers stay in control.
 - `SparkRayConcurrencyLimitError` raises immediately and clears once an active task finishes.

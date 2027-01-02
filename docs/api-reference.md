@@ -11,7 +11,7 @@ SparkRayClient(
     api_key: str | None = None,              # defaults to $SPARKRAY_API_KEY
     *,
     base_url: str = "https://api.sparkray.ai",
-    request_timeout_seconds: float = 30.0,
+    request_timeout_seconds: float | None = None,  # None: 30 s, and 40 s for creating a task
     upload_timeout_seconds: float = 600.0,
     stream_timeout_seconds: float = 300.0,
     wait_timeout_seconds: float | None = None,
@@ -35,7 +35,7 @@ Both clients support context-manager usage (`with SparkRayClient() as client:` a
 | --- | --- |
 | `quote_task(model=..., input_data=...)` | Price a task in USD without creating it or reserving funds. |
 | `run(model=..., input_data=..., max_cost_usd=..., idempotency_key=..., webhook_url=..., wait=True, timeout_seconds=...)` | Guarded paid run: quote, enforce `max_cost_usd`, create with `expected_cost`, and wait until terminal. |
-| `run_batch(rows, max_total_cost_usd=..., concurrency=4, batch_id="")` | Quote all rows, check combined worst-case USD cost, then create and wait in manifest order. |
+| `run_batch(rows, max_total_cost_usd=..., concurrency=4, batch_id="", retry_failed=False, resume=None)` | Quote all rows, check combined worst-case USD cost, then create and wait in manifest order. Errors carry `results` and `rows`; `resume=error.rows` continues without paying again. |
 | `create_task(model=..., input_data=..., idempotency_key=..., expected_cost=..., webhook_url=...)` | Create one asynchronous paid task; returns `taskId`, `state`, and `estimatedCost`. |
 | `get_task(task_id, timeout_seconds=...)` | Fetch the authoritative task record (`cost` is reserved until `settled` is `True`). |
 | `wait_for_terminal(task_id, timeout_seconds=..., raise_on_failure=False, interval=..., max_interval=...)` | Poll until `is_terminal(task)` is `True` (keeps polling while `review_pending`). |
