@@ -97,10 +97,11 @@ tags:
       is relayed in the protocol's own error shape when it has one.
 
       On the synchronous endpoints 429 and 503 can mean that your own request was not accepted yet, or that
-      the model is busy or unavailable. In the second case you were not charged, and the idempotency key, if
-      there was one, is used up; the message then asks for a new key. 503 `review_pending` is different: the
-      outcome is being verified and the call may be charged. Do not send it again; read the task named in
-      `X-SparkRay-Task-Id`.
+      the model is busy or unavailable. SparkRay then answers 429 `rate_limit_exceeded`, or 503
+      `service_unavailable` or `execution_unavailable`. You were not charged, and if the message asks for a new
+      idempotency key, the old one is used up. Any other 5xx on a call that has a task leaves the outcome open,
+      and the call may be charged: 502, 503 `review_pending`, or an error relayed from the model service. Do
+      not send it again; read the task named in `X-SparkRay-Task-Id`.
 
       With an idempotency key this rule is always safe: wait, then repeat with the same key. If that answers
       409 `request_already_received`, read the task named in `X-SparkRay-Task-Id` (needs `read_tasks`). If it
