@@ -487,6 +487,34 @@ class BatchTests(BothClients):
             self.assertEqual([item["taskId"] for item in done], ["sr_1", "sr_2", "sr_3"])
             self.assertEqual(len(backend.tasks), 3)
 
+    def test_an_uncertain_row_refused_with_400_has_no_task_and_can_be_corrected(self):
+        for kind in self.each():
+            options = {"client_options": {"max_retries": 0}}
+            backend = Backend(create_script=[None, UNAVAILABLE])
+            first = self.batch_fails(kind, backend, sparkray.SparkRayServerError, rows("a", "b"),
+                                     **options)
+            self.assertEqual(self.statuses(first), ["succeeded", "unknown"])
+            with self.assertRaisesRegex(ValueError, "no clear answer"):
+                self.batch(kind, backend, rows("a", "B"), resume=first.rows, **options)
+
+            # The key is looked up before the input is checked, so this answer settles it.
+            backend.create_script = [(400, "invalid_request", "prompt is not allowed")]
+            second = self.batch_fails(kind, backend, sparkray.SparkRayInvalidRequestError,
+                                      rows("a", "b"), resume=first.rows, **options)
+            self.assertEqual(self.statuses(second), ["succeeded", "not_created"])
+            self.assertFalse(second.outcome_unknown)
+            self.batch(kind, backend, rows("a", "B"), resume=second.rows, **options)
+            self.assertEqual(backend.paid, ["a", "B"])
+
+            # A 400 that follows another lost answer in the same call settles nothing.
+            backend = Backend(create_script=[UNAVAILABLE])
+            first = self.batch_fails(kind, backend, sparkray.SparkRayServerError, rows("b"),
+                                     **options)
+            backend.create_script = [UNAVAILABLE, (400, "invalid_request", "prompt is not allowed")]
+            second = self.batch_fails(kind, backend, sparkray.SparkRayInvalidRequestError,
+                                      rows("b"), resume=first.rows)
+            self.assertEqual(self.statuses(second), ["unknown"])
+
     def test_an_error_that_would_hit_every_row_stops_new_creates(self):
         for kind in self.each():
             for step, error_class in (
@@ -783,6 +811,20 @@ class Rewriter:
 
 
 class RewriteErrorTests(BothClients):
+    def test_a_rewrite_waits_50_seconds_unless_the_caller_chose_a_timeout(self):
+        for kind in self.each():
+            for options, expected in (({}, 50.0), ({"request_timeout_seconds": 30.0}, 30.0),
+                                      ({"request_timeout_seconds": 90}, 90.0)):
+                timeouts = []
+
+                def backend(method, url, headers, body, timeout, timeouts=timeouts):
+                    timeouts.append(timeout)
+                    return Rewriter()(method, url, headers, body, timeout)
+
+                call(kind, backend, "enhance_prompt", "sun",
+                     client_options={"monotonic": lambda: 0.0, **options})
+                self.assertEqual(timeouts, [expected])
+
     def test_a_lost_answer_hands_back_the_key_that_finds_the_rewrite(self):
         for kind in self.each():
             for step, error_class in (

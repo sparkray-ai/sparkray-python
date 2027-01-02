@@ -84,7 +84,7 @@ Cancellations (`asyncio.CancelledError`) and `KeyboardInterrupt` pass through un
 ## Automatic retry policy
 
 - Bounded to `max_retries=2` by default with exponential backoff and jitter.
-- A request and its retries share 30 seconds, or 40 when creating a task; `request_timeout_seconds` replaces both.
+- A request and its retries share 30 seconds, 40 when creating a task or 50 for `enhance_prompt`; `request_timeout_seconds` replaces all three.
 - Retries network errors, HTTP 429, and HTTP 5xx for reads, quotes, purges, and idempotency-keyed creates; other 4xx responses are never retried.
 - Honors `Retry-After` up to 60 seconds; longer delays raise immediately so callers stay in control.
 - `SparkRayConcurrencyLimitError` raises immediately and clears once an active task finishes.

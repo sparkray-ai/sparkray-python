@@ -70,6 +70,8 @@ REQUEST_TIMEOUT_SECONDS = 30.0
 # Creating a task hands it on before answering, and a stalled hand-over is answered after about
 # 28 seconds. 30 would leave almost no margin to receive that answer and the task ID in it.
 CREATE_TIMEOUT_SECONDS = 40.0
+# A prompt rewrite tries up to four models for 10 s each, then has up to 10 s to settle the charge.
+REWRITE_TIMEOUT_SECONDS = 50.0
 # Sending bytes is not an API call. A large file in 30 seconds would demand an uplink most people
 # do not have, and the failure reads as a network fault when it is really this client hanging up
 # on itself.
@@ -2731,9 +2733,11 @@ class _Core:
                 outcome_unknown=True,
             )
         elif getattr(error, "outcome_unknown", False) or (
-            # Refused before the earlier create was looked up. A changed price is checked after
-            # it, so that answer proves there is no task.
-            uncertain and not isinstance(error, SparkRayPriceChangedError)
+            # Refused before the earlier create was looked up. The input and the price are checked
+            # after it, so a 400 or a changed price proves that it left no task.
+            uncertain
+            and getattr(error, "status", None) != 400
+            and not isinstance(error, SparkRayPriceChangedError)
         ):
             row.status = "unknown"
         else:
@@ -3393,9 +3397,10 @@ class SparkRayClient(_Core):
     """Synchronous SparkRay client.
 
     The key comes from ``api_key`` or the ``SPARKRAY_API_KEY`` environment variable. Every
-    request is bounded by ``request_timeout_seconds`` including its retries (default 30 s, and 40 s
-    for creating a task); reads, quotes, purges and keyed creates are retried up to
-    ``max_retries`` times on network errors, 429 and 5xx (never streams, never other 4xx).
+    request is bounded by ``request_timeout_seconds`` including its retries (default 30 s, 40 s for
+    creating a task and 50 s for ``enhance_prompt``); reads, quotes, purges and keyed creates are
+    retried up to ``max_retries`` times on network errors, 429 and 5xx (never streams, never other
+    4xx).
     """
 
     assets: SparkRayAssets
@@ -3602,13 +3607,17 @@ class SparkRayClient(_Core):
             body["webhookUrl"] = _require_text(hook, "webhook_url")
         return self._create("/v1/tasks", body, _idempotency_key(idempotency_key), outcome)
 
+    def _default_timeout(self, seconds: float) -> float:
+        """``seconds``, unless the caller chose a request timeout."""
+        if self._default_timeouts and self.request_timeout_seconds == REQUEST_TIMEOUT_SECONDS:
+            return seconds
+        return self.request_timeout_seconds
+
     def _create(
         self, path: str, body: Mapping[str, Any], key: str, outcome: _CreateOutcome | None = None
     ) -> dict[str, Any]:
         """Send one paid create under ``key``; an error says what became of it."""
-        timeout = self.request_timeout_seconds
-        if self._default_timeouts and timeout == REQUEST_TIMEOUT_SECONDS:
-            timeout = CREATE_TIMEOUT_SECONDS
+        timeout = self._default_timeout(CREATE_TIMEOUT_SECONDS)
         outcome = outcome or _CreateOutcome()
         try:
             created, _ = self._request_with_headers(
@@ -4071,6 +4080,7 @@ class SparkRayClient(_Core):
                 "POST", f"{JOBS_PREFIX}/prompts/enhance", capability="run_models", retryable=False,
                 body={k: v for k, v in fields.items() if v is not None},
                 headers={"Idempotency-Key": key}, outcome=outcome,
+                timeout_seconds=self._default_timeout(REWRITE_TIMEOUT_SECONDS),
             )
         except BaseException as error:
             _attach_rewrite(error, key, outcome)

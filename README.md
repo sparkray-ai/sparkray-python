@@ -196,10 +196,11 @@ them directly.
 Automatic retries are bounded (2 by default, `max_retries=`), with exponential backoff and jitter.
 Reads, quotes, purges and creates are retried on network errors, 429 and 5xx; other 4xx never are.
 A create is retried only under its idempotency key, so a retry returns the original task instead of
-a second one. A request and its retries share 30 seconds, or 40 when creating a task;
-`request_timeout_seconds=` replaces both. A `Retry-After` is honoured; one longer than 60 seconds is raised instead of slept
-through. Too many active tasks is raised at once: it clears when a running task finishes. Streams
-are never retried, because a retry is a second paid request.
+a second one. A request and its retries share 30 seconds, 40 when creating a task or 50 for
+`enhance_prompt`; `request_timeout_seconds=` replaces all three. A `Retry-After` is honoured; one
+longer than 60 seconds is raised instead of slept through. Too many active tasks is raised at once:
+it clears when a running task finishes. Streams are never retried, because a retry is a second paid
+request.
 
 While a task's `errorCode` is `review_pending` (and it is not terminal), the submission is being
 verified: the task exists, so keep polling and never resubmit. `wait_for_terminal` does that.
@@ -383,8 +384,9 @@ except SparkRayError as error:
   still found by its content and not paid for twice, but a failed row that was redone since is
   reported as failed again.
 - `resume` keeps every row that has a task, even after other rows were corrected or appended, and
-  sends a row with no clear answer again exactly as before. A row that has a task and was changed is
-  refused. To continue in another process, save `[row.to_dict() for row in error.rows]` as JSON.
+  sends a row with no clear answer again exactly as before. If that is answered with 400, the row has
+  no task and can be corrected. A row that has a task and was changed is refused. To continue in
+  another process, save `[row.to_dict() for row in error.rows]` as JSON.
 - `retry_failed=True` creates a new paid task for rows whose task failed, at most one per row and
   call. Without it they report the same failure again.
 - `max_total_cost_usd` bounds the whole batch, including tasks kept from `resume`.

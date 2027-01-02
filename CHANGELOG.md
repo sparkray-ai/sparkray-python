@@ -6,13 +6,13 @@
 
 - Every error of a paid create carries `idempotency_key` (also a generated one) and `outcome_unknown`. Once the task exists, every error raised by `run`, including a cancellation and `KeyboardInterrupt`, carries `task_id`.
 - Errors of the paid `enhance_prompt` carry `idempotency_key` and `outcome_unknown`, and say what the same key returns.
-- `run_batch` errors carry `results` and `rows` (one `BatchRow` per row with `status`, `task_id` and `error`). `resume=` takes those rows back, or their `to_dict()` form, and continues without paying again for rows that have a task. `retry_failed=True` creates a new paid task for rows whose task failed, at most one per row and call. Corrected and added rows are found again by their content, also when `resume` has the rows of an older error. A `resume` with a gap, a repeated row or more rows than the batch raises `ValueError` before anything is sent.
+- `run_batch` errors carry `results` and `rows` (one `BatchRow` per row with `status`, `task_id` and `error`). `resume=` takes those rows back, or their `to_dict()` form, and continues without paying again for rows that have a task. `retry_failed=True` creates a new paid task for rows whose task failed, at most one per row and call. Corrected and added rows are found again by their content, also when `resume` has the rows of an older error. A `resume` with a gap, a repeated row or more rows than the batch raises `ValueError` before anything is sent. A row with no clear answer can be corrected once sending it again is answered with 400, which proves that it has no task.
 - `SparkRayEmailNotVerifiedError` and `SparkRayModelUnavailableError`, both subclasses of `SparkRayPermissionError`.
 
 ### Changed
 
 - A failed row no longer stops the rest of `run_batch`. Errors that would hit every row still stop new creates. The error of the first failed row is still the one raised, after the other rows are done.
-- Creating a task waits up to 40 seconds by default instead of 30. An explicit `request_timeout_seconds` still applies to every request.
+- Creating a task waits up to 40 seconds by default instead of 30, and `enhance_prompt` up to 50. An explicit `request_timeout_seconds` still applies to every request.
 - `task_id` on a failed create now only names a task that exists. The ID of a task the server refused is no longer reported there.
 
 ### Fixed

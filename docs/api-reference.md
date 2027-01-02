@@ -11,7 +11,7 @@ SparkRayClient(
     api_key: str | None = None,              # defaults to $SPARKRAY_API_KEY
     *,
     base_url: str = "https://api.sparkray.ai",
-    request_timeout_seconds: float | None = None,  # None: 30 s, and 40 s for creating a task
+    request_timeout_seconds: float | None = None,  # None: 30 s, 40 s to create a task, 50 s to enhance
     upload_timeout_seconds: float = 600.0,
     stream_timeout_seconds: float = 300.0,
     wait_timeout_seconds: float | None = None,
