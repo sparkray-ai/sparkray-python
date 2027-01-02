@@ -45,7 +45,6 @@ from collections import deque
 from collections.abc import (
     AsyncIterator,
     Callable,
-    Collection,
     Coroutine,
     Generator,
     Iterable,
@@ -118,6 +117,15 @@ MAX_RETRY_AFTER_SECONDS = 60.0
 RETRYABLE_HTTP = frozenset({429, 500, 502, 503, 504})
 # A create refused with one of these is about that request alone; other rows of a batch go on.
 _ROW_REFUSED_HTTP = frozenset({400, 404, 409, 413, 422})
+# The ``error.type`` and ``error.code`` the server sends with each of them. A gateway in between may
+# answer the same status in the same format, but with values of its own.
+_CREATE_REFUSALS: Mapping[int, tuple[str, str]] = {
+    400: ("invalid_request_error", "invalid_request"),
+    404: ("invalid_request_error", "model_not_found"),
+    409: ("invalid_request_error", "invalid_request"),
+    413: ("invalid_request_error", "invalid_request"),
+    422: ("api_error", "task_creation_failed"),
+}
 # run_batch(retry_failed=True) redoes a failed row under "<key>-r1", "<key>-r2", ... up to this.
 BATCH_REDO_LIMIT = 20
 
@@ -295,7 +303,6 @@ class SparkRayApiError(SparkRayError, RuntimeError):
 
     default_recovery = ""
     _recovery: str | None = None
-    _from_server = False  # SparkRay wrote this answer, not a proxy in between
 
     def __init__(
         self,
@@ -661,22 +668,6 @@ def _status_from_code(code: object, fallback: int) -> int:
     if 10000 <= code < 60000:
         return code // 100
     return fallback
-
-
-def _is_server_error(payload: object) -> bool:
-    """Whether an error body has one of SparkRay's two formats. A ``code`` alone is not enough:
-    a gateway may answer ``{"code": 400, "message": "Bad Request"}`` on its own."""
-    if not isinstance(payload, Mapping):
-        return False
-    error = payload.get("error")
-    if isinstance(error, Mapping):
-        texts = (error.get("type"), error.get("code"))
-    else:
-        code = payload.get("code")
-        if isinstance(code, bool) or not isinstance(code, int):
-            return False
-        texts = (payload.get("msg"), payload.get("request_id"))
-    return all(isinstance(text, str) and text for text in texts)
 
 
 def _error_class(
@@ -2754,7 +2745,7 @@ class _Core:
             # Refused before the earlier create was looked up. The input and the price are checked
             # after it, so the server's 400 or a changed price proves that it left no task.
             uncertain
-            and not _refused_by_server(error, {400})
+            and not (getattr(error, "status", None) == 400 and _refused_by_server(error))
             and not isinstance(error, SparkRayPriceChangedError)
         ):
             row.status = "unknown"
@@ -3008,18 +2999,18 @@ def _stops_batch(job: _BatchJob, error: BaseException) -> bool:
     )
 
 
-def _refused_by_server(error: BaseException | None, statuses: Collection[int]) -> bool:
-    """Whether SparkRay itself refused the request with one of ``statuses``. The same status from
-    a proxy in between says nothing about the key: the server never saw the request."""
-    return isinstance(error, SparkRayApiError) and error.status in statuses and error._from_server
+def _refused_by_server(error: BaseException | None) -> bool:
+    """Whether the server itself refused this create. Any other answer with the same status may be
+    a proxy's own, which says nothing about the key: the server never saw the request."""
+    return isinstance(error, SparkRayApiError) and (
+        (error.type, error.code) == _CREATE_REFUSALS.get(error.status)
+    )
 
 
 def _has_no_task(error: BaseException | None) -> bool:
     """Whether a refused create proves that its key has no task: the server looks the key up
     before it checks the request, the price and the number of active tasks."""
-    return isinstance(error, SparkRayConcurrencyLimitError) or _refused_by_server(
-        error, _ROW_REFUSED_HTTP
-    )
+    return isinstance(error, SparkRayConcurrencyLimitError) or _refused_by_server(error)
 
 
 def _attach_batch(error: BaseException, jobs: list[_BatchJob]) -> None:
@@ -4354,7 +4345,7 @@ class SparkRayClient(_Core):
         cls = _error_class(effective, code, text, pricing=pricing)
         if cls is SparkRayMissingCapabilityError and capability:
             text = f"{text} (this API key lacks the {capability} permission)"
-        error = cls(
+        return cls(
             text,
             status=status,
             code=code,
@@ -4368,8 +4359,6 @@ class SparkRayClient(_Core):
             capability=capability,
             task_id=_header(headers, TASK_ID_HEADER),
         )
-        error._from_server = _is_server_error(payload)
-        return error
 
     def _request(
         self,

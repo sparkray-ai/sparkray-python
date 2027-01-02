@@ -32,6 +32,9 @@ PROXY_400 = (
     b'{"error":"Bad Request"}',
     b'{"error":{"code":400,"message":"Bad Request","status":"INVALID_ARGUMENT"}}',
     b'{"error":{"code":"BadRequest","message":"Bad Request"}}',
+    b'{"error":{"type":"BadRequest","code":"InvalidParameter"}}',
+    b'{"error":{"type":"invalid_request_error","code":"400"}}',
+    b'{"code":400,"msg":"Bad Request","request_id":"req_1"}',  # not the format of this endpoint
 )
 
 
@@ -57,7 +60,8 @@ class Backend:
 
     @staticmethod
     def error(status, code, message, headers=None):
-        body = {"error": {"message": message, "type": "api_error", "code": code, "param": None}}
+        kind = "invalid_request_error" if status in (400, 404, 409, 413) else "api_error"
+        body = {"error": {"message": message, "type": kind, "code": code, "param": None}}
         return status, headers or {}, json.dumps(body).encode()
 
     def __call__(self, method, url, headers, body, timeout):
@@ -372,6 +376,12 @@ class BatchTests(BothClients):
         self.assertIs(type(raised.exception), error_class)
         return raised.exception
 
+    def batch_fails_with(self, kind, backend, status, manifest, **kwargs):
+        with self.assertRaises(sparkray.SparkRayApiError) as raised:
+            self.batch(kind, backend, manifest, **kwargs)
+        self.assertEqual(raised.exception.status, status)
+        return raised.exception
+
     def statuses(self, error):
         return [row.status for row in error.rows]
 
@@ -561,6 +571,18 @@ class BatchTests(BothClients):
                 with self.assertRaisesRegex(ValueError, "no clear answer"):
                     self.batch(kind, backend, rows("a", "B"), resume=error.rows)
                 self.assertEqual(backend.paid, ["a", "b"], body)
+
+    def test_only_the_servers_own_refusal_says_that_a_row_has_no_task(self):
+        refusals = {400: "invalid_request", 404: "model_not_found", 409: "invalid_request",
+                    413: "invalid_request", 422: "task_creation_failed"}
+        for kind in self.each():
+            for status, code in refusals.items():
+                for sent, expected in ((code, "not_created"), ("InvalidParameter", "unknown")):
+                    backend = Backend()
+                    self.batch(kind, backend, rows("a", "b"))
+                    backend.create_script = [None, (status, sent, "refused")]
+                    error = self.batch_fails_with(kind, backend, status, rows("a", "b"))
+                    self.assertEqual(self.statuses(error), ["succeeded", expected], (status, sent))
 
     def test_an_error_that_would_hit_every_row_stops_new_creates(self):
         for kind in self.each():
