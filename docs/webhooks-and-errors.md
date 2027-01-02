@@ -77,7 +77,9 @@ Errors raised by `create_task`, `retry_task`, `run` and `run_batch` carry what i
 | `idempotency_key` | The key the create was sent under, including a generated one. |
 | `outcome_unknown` | `True` when no clear answer came back and the task may exist. Send the identical request again under `idempotency_key`; an existing task is returned instead of a second paid one. |
 
-Cancellations (`asyncio.CancelledError`) and `KeyboardInterrupt` pass through unchanged and carry the same attributes.
+Cancellations (`asyncio.CancelledError`) and `KeyboardInterrupt` pass through unchanged and carry the same attributes. The `TimeoutError` of `asyncio.wait_for` or `asyncio.timeout` does not: read them from its `__cause__`, for example `error.__cause__.task_id`. The task keeps running.
+
+`enhance_prompt` errors carry `idempotency_key` and `outcome_unknown` as well. The same request under the same key returns a finished rewrite without a second charge. It answers 409 while the first request is still running, and after one that ended without a charge: wait two minutes, send it again, and use a new key only if the answer is the same.
 
 ## Automatic retry policy
 

@@ -170,6 +170,11 @@ Every error of a paid create also says how to recover without paying twice:
   request again (same input and `expected_cost`) under `error.idempotency_key`: an existing task is
   returned instead of a second paid one.
 
+`asyncio.wait_for` and `asyncio.timeout` raise a plain `TimeoutError` without these attributes. They
+are on its `__cause__`, the cancellation that reached the client: `error.__cause__.task_id`. The
+task keeps running. Prefer `timeout_seconds` on `run` and `wait_for_terminal`, whose error carries
+them directly.
+
 | Class | When |
 | --- | --- |
 | `SparkRayAuthenticationError` | 401: missing, unknown, revoked or expired key |
@@ -254,7 +259,10 @@ and `get_asset_entity(entity_id)`. Follow `nextCursor` until absent and use each
 `uri` in the order returned in `assets`. For a paid rewrite use
 `enhance_prompt(prompt, task_type="text-to-image", approach="expand", look="anime")`.
 Before rewriting, check `GET /console/v1/catalog/prompt-enhance` and approve the current
-`maxCostUsd` reservation. Generation is a separate paid request.
+`maxCostUsd` reservation. Generation is a separate paid request. A failed call carries
+`error.idempotency_key` too. When `error.outcome_unknown` is set, send the same request again under
+that key: a finished rewrite is returned without a second charge. A 409 then means that the first
+request is still running or ended without a charge. Use a key for one prompt only.
 
 ```python
 # Text, streamed as chat-completion chunks.
@@ -349,7 +357,7 @@ A row whose task fails, or whose own request is refused, does not stop the other
 would hit every row (401, 402, 403, rate limit, network, 5xx) stops new creates, while rows already
 accepted are finished. The error of the first failed row is raised at the end. It carries `results`
 (one entry per row, `None` where there is no result) and `rows`, with each row's `status`, `task_id`
-and `error`. Pass `rows` back as `resume` to continue:
+and `error`. Pass `rows` of the most recent error back as `resume` to continue:
 
 ```python
 from sparkray import SparkRayError
@@ -368,6 +376,10 @@ except SparkRayError as error:
     )
 ```
 
+- Always pass all `rows` of the most recent error. Older ones do not know the tasks created since.
+  A row that was corrected or added after them is still found by its content and not paid for twice,
+  but a failed row that was redone since is reported as failed again. A row left out of `resume`
+  counts as new.
 - `resume` keeps every row that has a task, even after other rows were corrected or appended, and
   sends a row with no clear answer again exactly as before. A row that has a task and was changed is
   refused. To continue in another process, save `[row.to_dict() for row in error.rows]` as JSON.
@@ -375,7 +387,12 @@ except SparkRayError as error:
   call. Without it they report the same failure again.
 - `max_total_cost_usd` bounds the whole batch, including tasks kept from `resume`.
 - Without `resume`, reuse the same rows and `batch_id` on replay. Changing either changes the
-  idempotency keys and can pay for finished rows again.
+  idempotency keys and can pay for finished rows again, and so does replaying without `resume` after
+  rows were corrected with it.
+- `not_created` means that this call created no task for the row. A row that was refused with 401,
+  402, 403 or 429, or never sent, can still have a task from an earlier run whose `rows` were not
+  passed. When the call meets a task of such a run, those rows are `unknown` instead. Before you
+  change a row like that, replay the unchanged batch or look for its task with `list_tasks`.
 
 Use `client.download_outputs(task, "out")` to save available files without overwriting existing
 ones. Await both calls on the async client.

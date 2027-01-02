@@ -291,6 +291,7 @@ class SparkRayApiError(SparkRayError, RuntimeError):
     """
 
     default_recovery = ""
+    _recovery: str | None = None
 
     def __init__(
         self,
@@ -323,6 +324,8 @@ class SparkRayApiError(SparkRayError, RuntimeError):
     @property
     def recovery(self) -> str:
         """What to do about this error, or an empty string when there is nothing specific."""
+        if self._recovery is not None:
+            return self._recovery
         if self.outcome_unknown:
             return (
                 "the task may exist: send the identical request again with the same "
@@ -702,9 +705,11 @@ class _CreateOutcome:
     def __init__(self) -> None:
         self.unknown = False
         self.task_id: str | None = None
+        self.attempts = 0
         self._earlier = False
 
     def sending(self) -> None:
+        self.attempts += 1
         self._earlier = self.unknown
         self.unknown = True
 
@@ -747,6 +752,44 @@ def _attach_create(error: BaseException, key: str, outcome: _CreateOutcome) -> N
         "second paid one"
     ) if outcome.unknown else ""
     _attach(error, advice, idempotency_key=key, task_id=None, outcome_unknown=outcome.unknown)
+
+
+# Reasons of a rewrite that ended without a charge. Its key stays taken all the same.
+_REWRITE_FAILED_REASONS = frozenset({"ENHANCEMENT_FAILED", "CONTENT_REJECTED"})
+
+
+def _attach_rewrite(error: BaseException, key: str, outcome: _CreateOutcome) -> None:
+    """Details of a paid prompt rewrite that returned nothing.
+
+    Unlike a create, the same key only finds a rewrite that finished. One that is still running,
+    or that ended without a charge, answers 409.
+    """
+    reason = getattr(error, "reason", None)
+    conflict = isinstance(error, SparkRayConflictError)
+    unknown = conflict or (
+        outcome.unknown
+        and reason not in _REWRITE_FAILED_REASONS
+        and reason != "ENHANCEMENT_UNAVAILABLE"  # refused before anything was reserved
+    )
+    later = (
+        "the first request is still running or ended without a charge: wait two minutes and send "
+        "it again, and use a new key only if the answer is the same"
+    )
+    if conflict:
+        advice = f"This means that {later}"
+    elif unknown:
+        advice = (
+            "The rewrite may have finished and been charged. Send the identical request again with "
+            f"idempotency_key={key!r}: a finished rewrite is returned without a second charge. If "
+            f"that answers 409, {later}"
+        )
+    elif reason in _REWRITE_FAILED_REASONS:
+        advice = "This key cannot be used again: send the next request with a new one"
+    else:
+        advice = ""
+    _attach(error, advice, idempotency_key=key, task_id=None, outcome_unknown=unknown)
+    if advice and isinstance(error, SparkRayApiError):
+        error._recovery = advice
 
 
 def _attach_accepted(error: BaseException, key: str | None, task_id: str) -> None:
@@ -1279,6 +1322,7 @@ class _ConnectionPool:
         content_length: int | None = None,
         accept_gzip: bool = False,
         idempotent: bool | None = None,
+        on_resend: Callable[[], None] | None = None,
     ) -> TransportResult:
         parsed = urllib.parse.urlsplit(url)
         scheme = parsed.scheme.lower()
@@ -1339,6 +1383,8 @@ class _ConnectionPool:
                         if stream_start is None:
                             raise
                         body_stream.seek(stream_start)
+                    if on_resend is not None:
+                        on_resend()
                     continue
                 raise
             except BaseException:
@@ -2618,27 +2664,39 @@ class _Core:
                 # An uncertain create is only safe to send again exactly as it was sent.
                 row.expected_cost = earlier_cost or job.check.expected_cost
                 row.worst_case_usd = _usd_text(job.worst_case_usd)
+                outcome = _CreateOutcome()
                 try:
                     created = yield (
-                        "create",
+                        "create_row",
                         {
                             "model": job.model,
                             "input_data": job.input,
                             "idempotency_key": job.key,
                             "expected_cost": row.expected_cost,
                         },
+                        outcome,
                     )
                 except BaseException as error:
+                    if isinstance(error, SparkRayIdempotencyConflictError) and not uncertain:
+                        job.found_earlier_run = True
                     self._batch_create_failed(row, error, uncertain)
                     if uncertain and row.status == "unknown":
                         row.expected_cost = earlier_cost
                     raise
                 row.task_id = created["taskId"]
                 row.status = "accepted"
-                # A new task is never terminal yet: this is the failed task of an earlier run.
-                # A task created here that fails later is reported, not paid for again.
-                replayed_failure = created.get("state") in FAILED_STATES
-                if not (retry_failed and replayed_failure and job.redo < BATCH_REDO_LIMIT):
+                # The first answer to a new create is never terminal, so a task that already ended
+                # is from an earlier run. After a resend it may be the one this call created (a 503
+                # can reject a task it stored): that one is reported, not created once more.
+                ended = outcome.attempts == 1 and created.get("state") in TERMINAL_STATES
+                if ended and not uncertain:
+                    job.found_earlier_run = True
+                if not (
+                    retry_failed
+                    and ended
+                    and created.get("state") in FAILED_STATES
+                    and job.redo < BATCH_REDO_LIMIT
+                ):
                     break
                 row.status = "failed"
                 job.redo += 1
@@ -2692,12 +2750,18 @@ _BATCH_KEY = re.compile(r"(batch-[0-9a-f]{64}-\d+)(?:-r([1-9]\d?))?")
 class BatchRow:
     """What became of one row of ``run_batch``.
 
-    ``status`` is ``not_created`` (no task, nothing charged), ``unknown`` (the create had no clear
-    answer, a task may exist), ``accepted`` (the task exists and had not finished when it was last
-    read), ``succeeded`` or ``failed`` (the task ended ``failed``, ``expired`` or ``canceled``).
+    ``status`` is ``not_created`` (this call created no task for the row), ``unknown`` (a task may
+    exist: the create had no clear answer, or an earlier run of the batch came to light),
+    ``accepted`` (the task exists and had not finished when it was last read), ``succeeded`` or
+    ``failed`` (the task ended ``failed``, ``expired`` or ``canceled``).
 
-    Pass the rows back as ``run_batch(..., resume=error.rows)``. ``to_dict`` gives a JSON-safe
-    form that ``resume`` accepts as well, to continue in another process.
+    ``not_created`` covers this call and the rows given as ``resume``. A row refused before the
+    server looked up its key (401, 402, 403, 429), or never sent, can still have a task from an
+    earlier run whose rows were not passed.
+
+    Pass the rows of the most recent error back as ``run_batch(..., resume=error.rows)``.
+    ``to_dict`` gives a JSON-safe form that ``resume`` accepts as well, to continue in another
+    process.
     """
 
     index: int
@@ -2737,6 +2801,8 @@ class _BatchJob:
     quote: dict[str, Any] | None = None
     check: QuoteCheck | None = None
     result: dict[str, Any] | None = None
+    # A create found a task that the caller's rows did not mention.
+    found_earlier_run: bool = False
 
     @property
     def key(self) -> str:
@@ -2776,7 +2842,8 @@ def _batch_rows(
 
 
 def _batch_jobs(
-    snapshot: list[dict[str, Any]], resume: Iterable[BatchRow | Mapping[str, Any]] | None
+    snapshot: list[dict[str, Any]], resume: Iterable[BatchRow | Mapping[str, Any]] | None,
+    batch_id: str,
 ) -> list[_BatchJob]:
     jobs = []
     for index, row in enumerate(snapshot):
@@ -2788,11 +2855,16 @@ def _batch_jobs(
         )
         jobs.append(_BatchJob(entry, row["model"], row["input"], row["key"]))
     seen: set[int] = set()
+    kept: set[int] = set()
+    bases: set[str] = set()
     for item in resume or ():
         earlier = _batch_earlier_row(item)
         if earlier.index in seen:
             raise ValueError(f"resume lists row {earlier.index} twice")
         seen.add(earlier.index)
+        match = _BATCH_KEY.fullmatch(earlier.idempotency_key)
+        assert match is not None
+        bases.add(match[1])
         job = jobs[earlier.index] if earlier.index < len(jobs) else None
         if job is None or job.row.row_hash != earlier.row_hash:
             if earlier.status in ("not_created", "failed"):
@@ -2803,10 +2875,34 @@ def _batch_jobs(
                 "is different now; nothing was created. Put the original row back in its place, "
                 "or leave it out of resume to pay for it again as a new row"
             )
-        match = _BATCH_KEY.fullmatch(earlier.idempotency_key)
-        assert match is not None
         job.row, job.base_key, job.redo = earlier, match[1], int(match[2] or 0)
+        kept.add(earlier.index)
+    if bases:
+        _batch_content_keys(jobs, kept, bases, batch_id)
     return jobs
+
+
+def _batch_content_keys(
+    jobs: list[_BatchJob], kept: set[int], bases: set[str], batch_id: str
+) -> None:
+    """Key the corrected and added rows of a continued batch by their own content.
+
+    The usual key covers the whole manifest, so correcting a second row would change the key of the
+    first one again, and rows from before that first correction would pay for it twice.
+    """
+    manifests = {base.rpartition("-")[0] for base in bases}
+    taken = {jobs[index].base_key for index in kept}
+    repeats: dict[str, int] = {}
+    for index, job in enumerate(jobs):
+        nth = repeats.get(job.row.row_hash, 0)
+        repeats[job.row.row_hash] = nth + 1
+        if index in kept or job.base_key.rpartition("-")[0] in manifests:
+            continue  # a row left out of an unchanged manifest keeps the key it had
+        digest = hashlib.sha256(json.dumps([batch_id, job.row.row_hash]).encode()).hexdigest()
+        while (key := f"batch-{digest}-{nth}") in taken:
+            nth += 1
+        taken.add(key)
+        job.base_key = job.row.idempotency_key = key
 
 
 def _batch_earlier_row(item: object) -> BatchRow:
@@ -2869,7 +2965,22 @@ def _stops_batch(job: _BatchJob, error: BaseException) -> bool:
     )
 
 
+def _has_no_task(error: BaseException | None) -> bool:
+    """Whether a refused create proves that its key has no task: the server looks the key up
+    before it checks the request, the price and the number of active tasks."""
+    return isinstance(error, SparkRayConcurrencyLimitError) or (
+        isinstance(error, SparkRayApiError) and error.status in _ROW_REFUSED_HTTP
+    )
+
+
 def _attach_batch(error: BaseException, jobs: list[_BatchJob]) -> None:
+    if any(job.found_earlier_run for job in jobs):
+        # That run may have created tasks for the rows this call did not get to as well.
+        for job in jobs:
+            if job.row.status == "not_created" and not _has_no_task(job.row.error):
+                job.row.worst_case_usd = _usd_text(job.worst_case_usd)
+                job.row.expected_cost = None
+                job.row.status = "unknown"
     rows = [replace(job.row) for job in jobs]
     counts = ", ".join(
         f"{sum(row.status == status for row in rows)} {label}"
@@ -3436,6 +3547,22 @@ class SparkRayClient(_Core):
         ``webhook_url`` (public HTTPS) receives ``task.succeeded`` / ``task.failed``;
         ``callback_url`` is an older name for it.
         """
+        return self._create_task(
+            _CreateOutcome(), model=model, input_data=input_data, idempotency_key=idempotency_key,
+            expected_cost=expected_cost, webhook_url=webhook_url, callback_url=callback_url,
+        )
+
+    def _create_task(
+        self,
+        outcome: _CreateOutcome,
+        *,
+        model: str,
+        input_data: Mapping[str, Any] | None = None,
+        idempotency_key: str | None = None,
+        expected_cost: str | Decimal | None = None,
+        webhook_url: str | None = None,
+        callback_url: str | None = None,
+    ) -> dict[str, Any]:
         body: dict[str, Any] = {
             "model": _require_identifier(model, "model"),
             "input": dict(input_data or {}),
@@ -3452,14 +3579,16 @@ class SparkRayClient(_Core):
         hook = webhook_url if webhook_url is not None else callback_url
         if hook is not None:
             body["webhookUrl"] = _require_text(hook, "webhook_url")
-        return self._create("/v1/tasks", body, _idempotency_key(idempotency_key))
+        return self._create("/v1/tasks", body, _idempotency_key(idempotency_key), outcome)
 
-    def _create(self, path: str, body: Mapping[str, Any], key: str) -> dict[str, Any]:
+    def _create(
+        self, path: str, body: Mapping[str, Any], key: str, outcome: _CreateOutcome | None = None
+    ) -> dict[str, Any]:
         """Send one paid create under ``key``; an error says what became of it."""
         timeout = self.request_timeout_seconds
         if self._default_timeouts and timeout == REQUEST_TIMEOUT_SECONDS:
             timeout = CREATE_TIMEOUT_SECONDS
-        outcome = _CreateOutcome()
+        outcome = outcome or _CreateOutcome()
         try:
             created, _ = self._request_with_headers(
                 "POST",
@@ -3677,9 +3806,10 @@ class SparkRayClient(_Core):
         first such row is raised at the end, with ``results`` (one entry per row, None where there
         is no result) and ``rows`` (one BatchRow per row).
 
-        ``resume`` takes the ``rows`` of that error. Rows that have a task keep it and are only
-        read, also when other rows were corrected or appended; a row with no clear answer is sent
-        again exactly as before. A changed row that already has a task raises ValueError.
+        ``resume`` takes the ``rows`` of the most recent such error, all of them. Rows that have a
+        task keep it and are only read, also when other rows were corrected or appended; a row with
+        no clear answer is sent again exactly as before. A changed row that already has a task
+        raises ValueError.
 
         ``retry_failed`` creates a new paid task for rows whose earlier task failed. Without it
         they report the same failure again. Each row creates at most one new task per call.
@@ -3687,7 +3817,7 @@ class SparkRayClient(_Core):
         ``max_total_cost_usd`` bounds the whole batch, including tasks kept from ``resume``.
         """
         ceiling = _positive_usd(max_total_cost_usd, "max_total_cost_usd")
-        jobs = _batch_jobs(_batch_rows(rows, concurrency, batch_id), resume)
+        jobs = _batch_jobs(_batch_rows(rows, concurrency, batch_id), resume, batch_id)
 
         def drive(job: _BatchJob, steps: Steps) -> dict[str, Any]:
             try:
@@ -3787,6 +3917,8 @@ class SparkRayClient(_Core):
             return self.quote_task(**action[1])
         if kind == "create":
             return self.create_task(**action[1])
+        if kind == "create_row":
+            return self._create_task(action[2], **action[1])
         raise AssertionError(f"unknown action {kind!r}")
 
     # ── Streaming ─────────────────────────────────────────────────────────
@@ -3899,17 +4031,30 @@ class SparkRayClient(_Core):
         language: str | None = None, direction: str | None = None,
         idempotency_key: str | None = None,
     ) -> EnhancedPrompt:
-        """Billable prompt rewrite. Reuse a key only for the same request."""
+        """Billable prompt rewrite. Not retried automatically.
+
+        Every error carries the key that was used as ``idempotency_key``. After an unclear answer
+        (``outcome_unknown``) send the same request again under it: a finished rewrite is returned
+        without a second charge, while one that is still running or failed answers 409. Use a key
+        for one request only: with another prompt it still returns the first rewrite.
+        """
         fields = {
             "prompt": _require_text(prompt, "prompt"), "task": task_type, "approach": approach,
             "look": look, "model": model, "locale": locale, "language": language,
             "direction": direction,
         }
-        return self._request(  # type: ignore[no-any-return]
-            "POST", f"{JOBS_PREFIX}/prompts/enhance", capability="run_models", retryable=False,
-            body={k: v for k, v in fields.items() if v is not None},
-            headers={"Idempotency-Key": _idempotency_key(idempotency_key)},
-        )
+        key = _idempotency_key(idempotency_key)
+        outcome = _CreateOutcome()
+        try:
+            rewrite, _ = self._request_with_headers(
+                "POST", f"{JOBS_PREFIX}/prompts/enhance", capability="run_models", retryable=False,
+                body={k: v for k, v in fields.items() if v is not None},
+                headers={"Idempotency-Key": key}, outcome=outcome,
+            )
+        except BaseException as error:
+            _attach_rewrite(error, key, outcome)
+            raise
+        return rewrite  # type: ignore[no-any-return]
 
     def import_file(self, url: str, *, token: str | None = None) -> dict[str, Any]:
         """Import a remote weights file by URL; returns the same record as ``commit_file``.
@@ -4247,6 +4392,7 @@ class SparkRayClient(_Core):
                         remaining,
                         accept_gzip=True,
                         idempotent=is_idempotent,
+                        on_resend=None if outcome is None else outcome.sending,
                     )
                 else:
                     status, response_headers, raw = self.transport(
@@ -4465,7 +4611,9 @@ class AsyncSparkRayClient(_Core):
         )
 
     async def _create(
-        self, key: str, create: Callable[..., dict[str, Any]], /, *args: Any, **kwargs: Any
+        self, key: str, create: Callable[..., Any], /, *args: Any,
+        attach: Callable[[BaseException, str, _CreateOutcome], None] = _attach_create,
+        **kwargs: Any,
     ) -> dict[str, Any]:
         try:
             return await self._to_thread(create, *args, **kwargs)  # type: ignore[no-any-return]
@@ -4473,7 +4621,7 @@ class AsyncSparkRayClient(_Core):
             # The worker thread is not interrupted: the request may still go through.
             outcome = _CreateOutcome()
             outcome.sending()
-            _attach_create(error, key, outcome)
+            attach(error, key, outcome)
             raise
 
     async def get_task(
@@ -4604,7 +4752,7 @@ class AsyncSparkRayClient(_Core):
         Same rules as ``SparkRayClient.run_batch``; a CancelledError carries ``rows`` as well.
         """
         ceiling = _positive_usd(max_total_cost_usd, "max_total_cost_usd")
-        jobs = _batch_jobs(_batch_rows(rows, concurrency, batch_id), resume)
+        jobs = _batch_jobs(_batch_rows(rows, concurrency, batch_id), resume, batch_id)
         errors: list[tuple[int, BaseException]] = []
         stopped = False
 
@@ -4688,6 +4836,10 @@ class AsyncSparkRayClient(_Core):
             return await self.quote_task(**action[1])
         if kind == "create":
             return await self.create_task(**action[1])
+        if kind == "create_row":
+            return await self._create(
+                action[1]["idempotency_key"], self._sync._create_task, action[2], **action[1]
+            )
         raise AssertionError(f"unknown action {kind!r}")
 
     # ── Streaming ─────────────────────────────────────────────────────────
@@ -4727,10 +4879,11 @@ class AsyncSparkRayClient(_Core):
         language: str | None = None, direction: str | None = None,
         idempotency_key: str | None = None,
     ) -> EnhancedPrompt:
-        return await self._to_thread(
-            self._sync.enhance_prompt, prompt, task_type=task_type, approach=approach, look=look,
-            model=model, locale=locale, language=language, direction=direction,
-            idempotency_key=idempotency_key,
+        key = _idempotency_key(idempotency_key)
+        return await self._create(  # type: ignore[return-value]
+            key, self._sync.enhance_prompt, prompt, attach=_attach_rewrite,
+            task_type=task_type, approach=approach, look=look, model=model, locale=locale,
+            language=language, direction=direction, idempotency_key=key,
         )
 
     async def import_file(self, url: str, *, token: str | None = None) -> dict[str, Any]:

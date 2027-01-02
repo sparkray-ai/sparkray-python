@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import http.server
 import json
 import threading
 import unittest
@@ -33,6 +34,7 @@ class Backend:
         self.price = price
         self.create_script = list(create_script)
         self.poll_error = poll_error
+        self.reject_new = False  # store a new task as failed and answer its create with a 503
         self.running: set[str] = set()
         self.tasks: dict[str, dict] = {}
         self.by_key: dict[str, tuple[str, str]] = {}
@@ -94,6 +96,9 @@ class Backend:
             self.tasks[task_id] = {"ends": ends, "cost": self.price, "key": key,
                                    "prompt": body["input"].get("prompt")}
             self.by_key[key] = (task_id, digest)
+            if self.reject_new:
+                self.tasks[task_id]["ends"] = "failed"
+                return self.error(*UNAVAILABLE)
         if isinstance(step, BaseException):
             raise step
         headers = {"X-SparkRay-Task-Id": task_id}
@@ -631,7 +636,249 @@ class BatchTests(BothClients):
         self.assertEqual(self.statuses(interrupt), ["not_created"])
 
 
+    def test_a_rejected_create_is_reported_and_not_redone_within_the_call(self):
+        # The server stores the task, fails it at once and answers 503. The automatic resend then
+        # finds that failed task, which looks like the failure of an earlier run.
+        for kind in self.each():
+            backend = Backend()
+            backend.reject_new = True
+            for calls in (1, 2, 3):
+                error = self.batch_fails(kind, backend, sparkray.SparkRayTaskFailedError,
+                                         rows("a"), retry_failed=True)
+                self.assertEqual(len(backend.tasks), calls, "one new task per call")
+                self.assertEqual(self.statuses(error), ["failed"])
+                self.assertEqual(error.task_id, f"sr_{calls}")
+
+            backend.reject_new = False
+            done = self.batch(kind, backend, rows("a"), resume=error.rows, retry_failed=True)
+            self.assertEqual(done[0]["taskId"], "sr_4")
+
+    def test_rows_from_before_a_correction_do_not_pay_for_it_twice(self):
+        for kind in self.each():
+            for stale in ("old rows", "row left out"):
+                backend = Backend(bad=["A", "B"])
+                first = self.batch_fails(kind, backend, sparkray.SparkRayTaskFailedError,
+                                         rows("A", "B"))
+                second = self.batch_fails(kind, backend, sparkray.SparkRayTaskFailedError,
+                                          rows("A2", "B"), resume=first.rows)
+                self.assertEqual(self.statuses(second), ["succeeded", "failed"])
+                self.assertEqual(backend.paid, ["A2"])
+
+                resume = first.rows if stale == "old rows" else second.rows[1:]
+                done = self.batch(kind, backend, rows("A2", "B2"), resume=resume)
+                self.assertEqual(done[0]["taskId"], second.rows[0].task_id)
+                self.assertEqual(backend.paid, ["A2", "B2"])
+
+    def test_equal_corrected_and_added_rows_each_get_their_own_task(self):
+        for kind in self.each():
+            backend = Backend(bad=["A", "B"])
+            first = self.batch_fails(kind, backend, sparkray.SparkRayTaskFailedError,
+                                     rows("A", "B"))
+            manifest = rows("same", "same", "same")
+            done = self.batch(kind, backend, manifest, resume=first.rows)
+            self.assertEqual([item["taskId"] for item in done], ["sr_3", "sr_4", "sr_5"])
+            self.batch(kind, backend, manifest, resume=first.rows)
+            self.assertEqual(backend.paid, ["same"] * 3)
+
+            # A row added next to one that kept its key must not share that key.
+            backend = Backend(bad=["A", "B"])
+            first = self.batch_fails(kind, backend, sparkray.SparkRayTaskFailedError,
+                                     rows("A", "B"))
+            second = self.batch_fails(kind, backend, sparkray.SparkRayTaskFailedError,
+                                      rows("same", "same", "B"), resume=first.rows[:1])
+            done = self.batch(kind, backend, rows("same", "same", "B2", "same"),
+                              resume=second.rows)
+            self.assertEqual(len({item["taskId"] for item in done}), 4)
+            self.assertEqual(backend.paid, ["same", "same", "B2", "same"])
+
+    def test_an_unchanged_manifest_keeps_its_keys_with_partial_or_empty_rows(self):
+        for kind in self.each():
+            backend = Backend(bad=["B"])
+            first = self.batch_fails(kind, backend, sparkray.SparkRayTaskFailedError,
+                                     rows("a", "B"))
+            for resume in ([], first.rows[1:]):
+                self.batch_fails(kind, backend, sparkray.SparkRayTaskFailedError, rows("a", "B"),
+                                 resume=resume)
+            self.assertEqual(len(backend.tasks), 2)
+
+    def test_a_blind_replay_that_meets_an_earlier_run_does_not_call_rows_uncreated(self):
+        for kind in self.each():
+            backend = Backend()
+            self.batch(kind, backend, rows("a", "b", "c", "d"))
+            backend.create_script = [None, (400, "invalid_request", "prompt is required"),
+                                     LIMITED, LIMITED, LIMITED]
+            error = self.batch_fails(kind, backend, sparkray.SparkRayInvalidRequestError,
+                                     rows("a", "b", "c", "d"))
+            # b was looked up and refused; c was refused before the lookup; d was never sent.
+            self.assertEqual(self.statuses(error),
+                             ["succeeded", "not_created", "unknown", "unknown"])
+            with self.assertRaisesRegex(ValueError, "no clear answer"):
+                self.batch(kind, backend, rows("a", "b", "C", "d"), resume=error.rows)
+            resume = [row.to_dict() for row in error.rows]
+            self.batch(kind, backend, rows("a", "b", "c", "d"), resume=resume)
+            self.assertEqual(len(backend.tasks), 4)
+
+
+class Rewriter:
+    """The prompt rewrite endpoint: a key finds its finished rewrite, whatever the prompt is, and
+    answers 409 when the first request failed or is still running."""
+
+    FAILED = (503, 50302, "Prompt enhancement failed. You were not charged.", "ENHANCEMENT_FAILED")
+    DECLINED = (400, 400, "This prompt could not be enhanced. You were not charged.",
+                "CONTENT_REJECTED")
+    OFFLINE = (503, 503, "prompt enhancement is unavailable", "ENHANCEMENT_UNAVAILABLE")
+    LOW = (402, 40201, "insufficient balance to enhance prompt", None)
+
+    def __init__(self, *script):
+        self.script = list(script)
+        self.keys: list[str] = []
+        self.done: dict[str, str | None] = {}
+
+    def __call__(self, method, url, headers, body, timeout):
+        key = headers["Idempotency-Key"]
+        self.keys.append(key)
+        step = self.script.pop(0) if self.script else None
+        if isinstance(step, tuple):
+            status, code, message, reason = step
+            if reason in ("ENHANCEMENT_FAILED", "CONTENT_REJECTED"):
+                self.done[key] = None
+            return self.answer(status, code, message, {"reason": reason} if reason else None)
+        if key in self.done and self.done[key] is None:
+            return self.answer(409, 409, "request does not match the saved operation",
+                               {"reason": "CONFLICT"})
+        replayed = key in self.done
+        text = self.done.setdefault(key, json.loads(body)["prompt"].upper())
+        if isinstance(step, BaseException):
+            raise step
+        if step == "garbled":
+            return 200, {}, b"<html>"
+        return self.answer(200, 200, "success", {"prompt": text, "replayed": replayed})
+
+    @staticmethod
+    def answer(status, code, message, data):
+        return status, {}, json.dumps({"code": code, "msg": message, "data": data}).encode()
+
+
+class RewriteErrorTests(BothClients):
+    def test_a_lost_answer_hands_back_the_key_that_finds_the_rewrite(self):
+        for kind in self.each():
+            for step, error_class in (
+                (TimeoutError("slow"), sparkray.SparkRayTimeoutError),
+                (ConnectionResetError("reset"), sparkray.SparkRayConnectionError),
+                ("garbled", sparkray.SparkRayApiError),
+            ):
+                backend = Rewriter(step)
+                error = self.failing(kind, backend, "enhance_prompt", error_class, "sun")
+                self.assertEqual([error.idempotency_key], backend.keys)
+                self.assertTrue(error.outcome_unknown)
+                self.assertIn(error.idempotency_key, str(error))
+                self.assertIn("409", str(error))
+                if isinstance(error, sparkray.SparkRayApiError):
+                    self.assertNotIn("task may exist", error.recovery)
+                again = call(kind, backend, "enhance_prompt", "sun",
+                             idempotency_key=error.idempotency_key)
+                self.assertEqual(again, {"prompt": "SUN", "replayed": True})
+
+    def test_a_rewrite_that_failed_says_that_its_key_is_spent(self):
+        for kind in self.each():
+            for step, error_class in ((Rewriter.FAILED, sparkray.SparkRayServerError),
+                                      (Rewriter.DECLINED, sparkray.SparkRayInvalidRequestError)):
+                backend = Rewriter(step)
+                error = self.failing(kind, backend, "enhance_prompt", error_class, "sun")
+                self.assertFalse(error.outcome_unknown)
+                self.assertIn("with a new one", error.recovery)
+                conflict = self.failing(kind, backend, "enhance_prompt",
+                                        sparkray.SparkRayConflictError, "sun",
+                                        idempotency_key=error.idempotency_key)
+                self.assertTrue(conflict.outcome_unknown, "a running one answers the same")
+                self.assertIn("wait two minutes", conflict.recovery)
+
+    def test_a_clear_refusal_carries_the_key_and_is_sent_once(self):
+        for kind in self.each():
+            for step, error_class in ((Rewriter.LOW, sparkray.SparkRayInsufficientBalanceError),
+                                      (Rewriter.OFFLINE, sparkray.SparkRayServerError)):
+                backend = Rewriter(step)
+                error = self.failing(kind, backend, "enhance_prompt", error_class, "sun",
+                                     idempotency_key="mine")
+                self.assertEqual((error.idempotency_key, backend.keys), ("mine", ["mine"]))
+                self.assertFalse(error.outcome_unknown)
+                self.assertNotIn("may have", str(error))
+
+
+class StaleConnectionTests(unittest.TestCase):
+    def test_a_silent_reconnect_counts_as_a_second_attempt(self):
+        """A kept-alive connection that drops is resent inside the connection pool. The task found
+        then may be the one the dropped request created."""
+        backend = Backend()
+        backend.reject_new = True
+        drops = [True]
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def handle_request(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                status, headers, data = backend("", self.path, self.headers, body, 0)
+                if status == 503 and drops:
+                    drops.clear()
+                    self.close_connection = True
+                    return  # the task is stored, the connection closes without an answer
+                self.send_response(status)
+                for name, value in {**headers, "Content-Length": str(len(data))}.items():
+                    self.send_header(name, value)
+                self.end_headers()
+                self.wfile.write(data)
+
+            do_GET = do_POST = handle_request
+
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            server.daemon_threads = True
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                with (
+                    unittest.mock.patch.dict("os.environ", {"NO_PROXY": "127.0.0.1"}),
+                    SparkRayClient(KEY, base_url=f"http://127.0.0.1:{server.server_port}",
+                                   sleep=lambda _: None) as client,
+                    self.assertRaises(sparkray.SparkRayTaskFailedError),
+                ):
+                    client.run_batch(rows("a"), max_total_cost_usd="1", retry_failed=True)
+            finally:
+                server.shutdown()
+                thread.join()
+        self.assertEqual(drops, [])
+        self.assertEqual(len(backend.tasks), 1)
+
+
 class AsyncBatchCancellationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_wait_for_keeps_the_details_on_the_cause(self):
+        backend = Backend()
+        backend.running.add("sr_1")
+        async def within(job):
+            async with asyncio.timeout(0.3):
+                await job
+
+        async with AsyncSparkRayClient(KEY, transport=backend) as client:
+            for limited, start in (
+                (lambda job: asyncio.wait_for(job, 0.3),
+                 lambda: client.run(model=MODEL, input_data={"prompt": "a"}, max_cost_usd="1")),
+                (within,
+                 lambda: client.run(model=MODEL, input_data={"prompt": "a"}, max_cost_usd="1")),
+                (lambda job: asyncio.wait_for(job, 0.3),
+                 lambda: client.run_batch(rows("a"), max_total_cost_usd="1")),
+            ):
+                backend.running.add(f"sr_{len(backend.tasks) + 1}")
+                with self.assertRaises(TimeoutError) as raised:
+                    await limited(start())
+                cause = raised.exception.__cause__
+                self.assertIsInstance(cause, asyncio.CancelledError)
+                self.assertEqual(cause.task_id, f"sr_{len(backend.tasks)}")
+                self.assertFalse(hasattr(raised.exception, "task_id"))
+            self.assertEqual(cause.rows[0].status, "accepted")
+
     async def test_a_cancelled_batch_can_be_continued(self):
         backend = Backend()
         backend.running.add("sr_2")

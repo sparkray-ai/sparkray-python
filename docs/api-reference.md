@@ -46,7 +46,7 @@ Both clients support context-manager usage (`with SparkRayClient() as client:` a
 | `create_download_url(task_id, key=..., download=...)` | Mint a fresh short-lived download URL `{key, url, expiresAt}`. |
 | `download_outputs(task, directory)` | Download available output assets locally without overwriting existing files. |
 | `stream(model=..., input_data=...)` | Open a `SparkRayStream` / `AsyncSparkRayStream` context manager for streamed chat completions. |
-| `enhance_prompt(prompt, task_type=..., approach=..., look=..., model=..., locale=..., language=..., direction=..., idempotency_key=...)` | Billable prompt rewrite returning an `EnhancedPrompt`. |
+| `enhance_prompt(prompt, task_type=..., approach=..., look=..., model=..., locale=..., language=..., direction=..., idempotency_key=...)` | Billable prompt rewrite returning an `EnhancedPrompt`. Errors carry `idempotency_key` and `outcome_unknown`. |
 
 ### Files, assets, and account
 

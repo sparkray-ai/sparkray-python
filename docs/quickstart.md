@@ -135,7 +135,7 @@ results = client.run_batch(
 )
 ```
 
-One failed row does not stop the others. The error raised at the end carries `results` and `rows` (`status`, `task_id` and `error` per row). Continue with them, correcting the rows that failed if needed:
+One failed row does not stop the others. The error raised at the end carries `results` and `rows` (`status`, `task_id` and `error` per row). Continue with all rows of the most recent error, correcting the rows that failed if needed:
 
 ```python
 results = client.run_batch(
