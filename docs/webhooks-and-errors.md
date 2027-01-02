@@ -52,7 +52,7 @@ All API errors subclass `SparkRayApiError` and expose `status`, `code`, `type`, 
 | `SparkRayInsufficientBalanceError` | HTTP 402 — insufficient available USD balance |
 | `SparkRaySpendCapExceededError` | HTTP 402 — key or account spend cap reached |
 | `SparkRayNotFoundError` | HTTP 404 — resource not found, or task created by a different key |
-| `SparkRayPriceChangedError` | HTTP 409 — model price increased since quote; re-quote and use a new idempotency key |
+| `SparkRayPriceChangedError` | HTTP 409 — model price increased since quote; re-quote and use a new idempotency key, but with `outcome_unknown` check first whether the task exists (`error.recovery`) |
 | `SparkRayIdempotencyConflictError` | HTTP 409 — idempotency key reused with a different request payload |
 | `SparkRayConflictError` | HTTP 409 — other conflict |
 | `SparkRayGoneError` | HTTP 410 — output expired or purged |
@@ -102,8 +102,8 @@ from sparkray import (
 
 try:
     task = client.run(model=MODEL, input_data=input_data, max_cost_usd="0.50")
-except SparkRayPriceChangedError:
-    print("Price changed; quote again before creating a new task.")
+except SparkRayPriceChangedError as error:
+    print("Price changed:", error.recovery)
 except SparkRayInsufficientBalanceError as error:
     print("Add USD funds:", error.recovery)
 except SparkRayMissingCapabilityError as error:

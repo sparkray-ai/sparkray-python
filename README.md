@@ -81,8 +81,8 @@ reserve; some models also return `maxAmountUsd`, the worst case. `check_quote` r
 
 `run` quotes, checks the quote against `max_cost_usd`, creates the task with `expectedCost` set to
 the quoted amount, and waits for the result. If the price rises between the quote and the create,
-the server refuses and `SparkRayPriceChangedError` is raised: nothing is created and nothing is
-resubmitted.
+the server refuses and `SparkRayPriceChangedError` is raised. The refused request is not charged, and
+nothing is resubmitted.
 
 ```python
 from sparkray import output_urls
@@ -149,8 +149,8 @@ from sparkray import (
 
 try:
     task = client.run(model=MODEL, input_data=input_data, max_cost_usd="0.50")
-except SparkRayPriceChangedError:
-    print("the price went up; quote again and decide")
+except SparkRayPriceChangedError as error:
+    print("the price went up:", error.recovery)
 except SparkRayInsufficientBalanceError as error:
     print("add funds:", error.recovery)
 except SparkRayMissingCapabilityError as error:
@@ -247,7 +247,9 @@ record. `examples/webhook_receiver.py` is a complete standard-library receiver.
 - No usable quote means no task: a missing, empty, zero or malformed amount fails closed, and so
   does a quote that could not be fetched (`SparkRayPricingUnavailableError`).
 - A price change is never accepted for you. Quote again, decide, and create with a new idempotency
-  key (the old one may be used up).
+  key (the old one may be used up). If `error.outcome_unknown` is set, an earlier attempt got no
+  answer and may have created the task: wait a minute and send the identical request once more with
+  the same key, or look for the task with `list_tasks`. Use a new key only if there is no task.
 - Keep one idempotency key per logical create and reuse it for every resend of that create,
   including after a timeout. A fresh key turns an unknown outcome into a second paid task.
 - Amounts are decimal strings; compare them with `decimal.Decimal` (`parse_usd`), never floats.
@@ -326,7 +328,8 @@ Never ship a key inside a browser, mobile or desktop app; call SparkRay from you
 - **`SparkRayEmailNotVerifiedError`**: verify the account's email address, then upload again.
 - **`SparkRayModelUnavailableError`**: pick another model; no key of this account can run it.
 - **`SparkRayNotFoundError` on a task you know exists**: it was created with a different key.
-- **`SparkRayPriceChangedError`**: quote again, review the new price and use a new idempotency key.
+- **`SparkRayPriceChangedError`**: follow `error.recovery`. Normally: quote again, review the new
+  price and use a new idempotency key.
 - **`SparkRayConcurrencyLimitError`**: wait for a running task to finish.
 - **`SparkRayWaitTimeoutError`**: the task is still running; call `wait_for_terminal(error.task_id)`.
 - **`ValueError` before any request**: an argument failed a local check (empty ID, non-positive
@@ -386,8 +389,10 @@ except SparkRayError as error:
 - `resume` keeps every row that has a task, even after other rows were corrected or appended, and
   sends a row with no clear answer again exactly as before. If SparkRay refuses that with 400 or 413,
   the row has no task and can be corrected. A 400 from a proxy in between proves nothing and leaves the
-  row `unknown`. A row that has a task and was changed is refused. To continue in another process,
-  save `[row.to_dict() for row in error.rows]` as JSON.
+  row `unknown`. A row that has a task and was changed is refused. After a price change `resume`
+  creates the row under a new key. If its create also got no answer, the row is `unknown` instead:
+  wait a minute before you continue, so that `resume` can tell whether there is a task. To continue
+  in another process, save `[row.to_dict() for row in error.rows]` as JSON.
 - `retry_failed=True` creates a new paid task for rows whose task failed, at most one per row and
   call. Without it they report the same failure again.
 - `max_total_cost_usd` bounds the whole batch, including tasks kept from `resume`.

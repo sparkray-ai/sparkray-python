@@ -17,14 +17,14 @@
 - Raises `SparkRayBudgetExceededError` if the worst-case amount (`maxAmountUsd` when present, otherwise `amountUsd`) exceeds `max_cost_usd`.
 - If the pricing service cannot produce a quote (`SparkRayPricingUnavailableError`), no task is created.
 
-When `client.run()` creates a task, it passes `expected_cost=quote["amountUsd"]`. If the model price increases between the quote and task creation, the server rejects the request with HTTP 409 and the SDK raises `SparkRayPriceChangedError` without creating or resubmitting the task.
+When `client.run()` creates a task, it passes `expected_cost=quote["amountUsd"]`. If the model price increases between the quote and task creation, the server rejects the request with HTTP 409 and the SDK raises `SparkRayPriceChangedError`. The refused request is not charged, and nothing is resubmitted.
 
 ## Idempotency guarantees
 
 - Generate one `idempotency_key` (such as a UUIDv4) per logical paid task and keep reusing it across retries or timeouts until the outcome is known.
 - Automatic client retries resend `create_task` only under its idempotency key, so a network retry returns the original task rather than creating a second paid task.
 - A create that fails without a clear answer raises an error with `outcome_unknown=True` and the key it used in `error.idempotency_key`, also when the SDK generated it.
-- If a price changes and you decide to accept the new quote, generate a new idempotency key: the old one may be used up.
+- If a price changes and you decide to accept the new quote, generate a new idempotency key: the old one may be used up. If the error has `outcome_unknown=True`, an earlier attempt got no answer and may have created the task. Wait a minute and send the identical request once more with the same key, or look for the task with `list_tasks`; use a new key only if there is no task.
 - Streams (`client.stream()`) are never retried automatically because re-sending a stream would start a second paid request.
 
 ## Checking balance and usage

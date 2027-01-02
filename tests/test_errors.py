@@ -342,6 +342,13 @@ class RefusalTests(unittest.TestCase):
             # A reason from the future is exposed and decides nothing.
             (unified(409, "invalid_request", "review the updated price", bad, reason="LATER"),
              m.SparkRayPriceChangedError, "LATER", "new Idempotency-Key"),
+            # A reason counts only with its own status.
+            (unified(400, "invalid_request", "no", bad, reason="PRICE_CHANGED"),
+             m.SparkRayInvalidRequestError, "PRICE_CHANGED", ""),
+            (unified(409, "invalid_request", "no", bad, reason="MODEL_NOT_AVAILABLE"),
+             m.SparkRayConflictError, "MODEL_NOT_AVAILABLE", ""),
+            (unified(403, "forbidden", "no", denied, reason="IDEMPOTENCY_CONFLICT"),
+             m.SparkRayMissingCapabilityError, "IDEMPOTENCY_CONFLICT", "run_models"),
             # The same refusals in the shape of /v1/messages.
             (anthropic(403, "forbidden", "no", denied, "IP_NOT_ALLOWED"),
              m.SparkRayIpNotAllowedError, "IP_NOT_ALLOWED", "IP address"),

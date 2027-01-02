@@ -127,6 +127,9 @@ _CREATE_REFUSALS = frozenset({
     (413, "invalid_request_error", "payload_too_large"),
     (422, "api_error", "task_creation_failed"),
 })
+# How long a create that got no answer may still be about to create its task. Until then, a price
+# refusal under the same key does not prove that there is none.
+_UNANSWERED_SECONDS = 60.0
 # run_batch(retry_failed=True) redoes a failed row under "<key>-r1", "<key>-r2", ... up to this.
 BATCH_REDO_LIMIT = 20
 
@@ -363,7 +366,7 @@ class SparkRayApiError(SparkRayError, RuntimeError):
             )
         if isinstance(self.code, int) and self.code in RECOVERY_BY_CODE:
             return RECOVERY_BY_CODE[self.code]
-        if self.reason == "UNSUPPORTED_PARAMETER":
+        if self.status == 400 and self.reason == "UNSUPPORTED_PARAMETER":
             return RECOVERY_BY_CODE[40004]
         if self.status == 413:
             return RECOVERY_BY_CODE[413]
@@ -456,10 +459,11 @@ class SparkRayConflictError(SparkRayApiError):
 
 class SparkRayPriceChangedError(SparkRayConflictError):
     """409 / 40901: the reservation would exceed the ``expectedCost`` sent, or the price rose during
-    submission. Nothing was charged.
+    submission. The refused request was not charged.
 
     Never resubmitted automatically: accepting a higher price is the caller's decision, and it needs
-    a new Idempotency-Key.
+    a new Idempotency-Key. With ``outcome_unknown``, an earlier attempt of the same call got no
+    answer and may have created the task: ``recovery`` says how to find out first.
     """
 
     default_recovery = RECOVERY_BY_CODE[40901]
@@ -797,15 +801,29 @@ def _attach_create(error: BaseException, key: str, outcome: _CreateOutcome) -> N
     if outcome.task_id:
         _attach_accepted(error, key, outcome.task_id)
         return
-    # The server looks the key up before it checks the price, so a price refusal also proves that
-    # no earlier attempt left a task.
-    unknown = outcome.unknown and not isinstance(error, SparkRayPriceChangedError)
     advice = (
         "The task may have been created. Send the identical request again (same input and "
         f"expected_cost) with idempotency_key={key!r}: an existing task is returned instead of a "
         "second paid one"
-    ) if unknown else ""
-    _attach(error, advice, idempotency_key=key, task_id=None, outcome_unknown=unknown)
+    ) if outcome.unknown else ""
+    if outcome.unknown and isinstance(error, SparkRayPriceChangedError):
+        advice = _attach_unsettled_price(error, key)
+    _attach(error, advice, idempotency_key=key, task_id=None, outcome_unknown=outcome.unknown)
+
+
+def _attach_unsettled_price(error: SparkRayPriceChangedError, key: str) -> str:
+    """Advice for a price change that leaves an earlier unanswered attempt open.
+
+    The server looks the key up, then asks for the price. An attempt that is still on its way can be
+    accepted at the old price in between.
+    """
+    error._recovery = (
+        "An earlier attempt got no answer and may have created the task. Wait a minute, then send "
+        "the identical request once more (same input and expected_cost) with "
+        f"idempotency_key={key!r}, or look for the task with list_tasks. Only if there is no task: "
+        "quote again, confirm the new amount and create with a new key"
+    )
+    return error._recovery
 
 
 # Reasons of a rewrite that ended without a charge. Its key stays taken all the same.
@@ -2736,16 +2754,31 @@ class _Core:
                 except BaseException as error:
                     if isinstance(error, SparkRayIdempotencyConflictError) and not uncertain:
                         job.found_earlier_run = True
+                    now = self.wall_time()
+                    if getattr(error, "outcome_unknown", False):
+                        row.unanswered_at = now
+                    elif (
+                        isinstance(error, SparkRayPriceChangedError)
+                        and row.unanswered_at is not None
+                        and now - row.unanswered_at < _UNANSWERED_SECONDS
+                    ):
+                        # The unanswered create of an earlier call may still be on its way.
+                        _attach(
+                            error, _attach_unsettled_price(error, job.key), outcome_unknown=True
+                        )
                     self._batch_create_failed(row, error, uncertain)
-                    if uncertain and row.status == "unknown":
+                    if row.status != "unknown":
+                        row.unanswered_at = None
+                    elif uncertain:
                         row.expected_cost = earlier_cost
-                    if isinstance(error, SparkRayPriceChangedError):
+                    if isinstance(error, SparkRayPriceChangedError) and row.status != "unknown":
                         # The refused create may have used up its key: continue under the next one.
                         job.redo += 1
                         row.idempotency_key = job.key
                     raise
                 row.task_id = created["taskId"]
                 row.status = "accepted"
+                row.unanswered_at = None
                 # The first answer to a new create is never terminal, so a task that already ended
                 # is from an earlier run. After a resend it may be the one this call created (a 503
                 # can reject a task it stored): that one is reported, not created once more.
@@ -2793,8 +2826,9 @@ class _Core:
             )
         elif getattr(error, "outcome_unknown", False) or (
             # Refused before the earlier create was looked up. The input and the price are checked
-            # after it, so the server's 400 or a changed price proves that it left no task. So does
-            # its 413, because the earlier create sent the same body.
+            # after it, so the server's 400 or a changed price proves that it left no task (the
+            # price only when the earlier create can no longer be on its way). So does its 413,
+            # because the earlier create sent the same body.
             uncertain
             and not (getattr(error, "status", None) in (400, 413) and _refused_by_server(error))
             and not isinstance(error, SparkRayPriceChangedError)
@@ -2824,7 +2858,9 @@ class BatchRow:
     earlier run whose rows were not passed.
 
     ``idempotency_key`` is the key of the row's create. After a price change it is the new key that
-    ``resume`` will use.
+    ``resume`` will use. A row whose create got no answer before the price change is ``unknown`` and
+    keeps its key: ``resume`` sends it again as it was, and a row with no task moves on to a new key
+    when at least a minute has passed since ``unanswered_at`` (Unix time).
 
     Pass the rows of the most recent error back as ``run_batch(..., resume=error.rows)``.
     ``to_dict`` gives a JSON-safe form that ``resume`` accepts as well, to continue in another
@@ -2839,6 +2875,7 @@ class BatchRow:
     expected_cost: str | None = None
     worst_case_usd: str | None = None
     error: BaseException | None = None
+    unanswered_at: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         data = {
@@ -2849,6 +2886,7 @@ class BatchRow:
             "task_id": self.task_id,
             "expected_cost": self.expected_cost,
             "worst_case_usd": self.worst_case_usd,
+            "unanswered_at": self.unanswered_at,
             "error": None,
         }
         if self.error is not None:
@@ -3002,7 +3040,7 @@ def _batch_earlier_row(item: object) -> BatchRow:
     row = BatchRow(**{
         name: data.get(name)
         for name in ("index", "status", "idempotency_key", "row_hash", "task_id",
-                     "expected_cost", "worst_case_usd")
+                     "expected_cost", "worst_case_usd", "unanswered_at")
     })  # type: ignore[arg-type]
     needs_task = row.status in ("accepted", "succeeded", "failed")
     if (
@@ -3017,6 +3055,7 @@ def _batch_earlier_row(item: object) -> BatchRow:
         or (not needs_task and row.task_id is not None)
         or (row.status != "not_created" and parse_usd(row.worst_case_usd) is None)
         or (row.expected_cost is not None and parse_usd(row.expected_cost) is None)
+        or (row.unanswered_at is not None and type(row.unanswered_at) not in (int, float))
     ):
         raise ValueError(
             f"resume entry {data.get('index')!r} is incomplete; pass error.rows, or its to_dict() "
@@ -3638,7 +3677,7 @@ class SparkRayClient(_Core):
         was used as ``idempotency_key``; ``outcome_unknown`` says the task may exist.
 
         ``expected_cost`` (a decimal string, normally a quote's ``amountUsd``) makes the server
-        refuse with SparkRayPriceChangedError, creating nothing, when it would reserve more.
+        refuse with SparkRayPriceChangedError when it would reserve more.
         ``webhook_url`` (public HTTPS) receives ``task.succeeded`` / ``task.failed``;
         ``callback_url`` is an older name for it.
         """
