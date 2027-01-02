@@ -2854,26 +2854,21 @@ def _batch_jobs(
             index, "not_created", row["key"], hashlib.sha256(content.encode()).hexdigest()
         )
         jobs.append(_BatchJob(entry, row["model"], row["input"], row["key"]))
-    seen: set[int] = set()
     kept: set[int] = set()
     bases: set[str] = set()
-    for item in resume or ():
-        earlier = _batch_earlier_row(item)
-        if earlier.index in seen:
-            raise ValueError(f"resume lists row {earlier.index} twice")
-        seen.add(earlier.index)
+    for earlier in _batch_earlier_rows(resume, len(jobs)):
         match = _BATCH_KEY.fullmatch(earlier.idempotency_key)
         assert match is not None
         bases.add(match[1])
-        job = jobs[earlier.index] if earlier.index < len(jobs) else None
-        if job is None or job.row.row_hash != earlier.row_hash:
+        job = jobs[earlier.index]
+        if job.row.row_hash != earlier.row_hash:
             if earlier.status in ("not_created", "failed"):
                 continue  # a corrected row is a new request
             what = f"task {earlier.task_id}" if earlier.task_id else "a create with no clear answer"
             raise ValueError(
                 f"row {earlier.index} already has {what} from the earlier run, but its content "
-                "is different now; nothing was created. Put the original row back in its place, "
-                "or leave it out of resume to pay for it again as a new row"
+                "is different now; nothing was created. Put the original row back in its place. To "
+                "pay for the changed one as well, add it at the end as a new row"
             )
         job.row, job.base_key, job.redo = earlier, match[1], int(match[2] or 0)
         kept.add(earlier.index)
@@ -2903,6 +2898,32 @@ def _batch_content_keys(
             nth += 1
         taken.add(key)
         job.base_key = job.row.idempotency_key = key
+
+
+def _batch_earlier_rows(
+    resume: Iterable[BatchRow | Mapping[str, Any]] | None, count: int
+) -> list[BatchRow]:
+    """All ``resume`` entries, which must cover the first rows of this batch without a gap. A row
+    that was filtered out would look like a new one and be paid for again."""
+    earlier = [_batch_earlier_row(item) for item in resume or ()]
+    given: set[int] = set()
+    for row in earlier:
+        if row.index in given:
+            problem = f"row {row.index} is listed twice"
+            break
+        given.add(row.index)
+    else:
+        missing = next((index for index in range(len(given)) if index not in given), None)
+        if missing is not None:
+            problem = f"row {missing} is missing"
+        elif len(given) > count:
+            problem = f"it has {len(given)} rows, but this batch has {count}"
+        else:
+            return earlier
+    raise ValueError(
+        f"resume does not fit this batch: {problem}. Nothing was sent. Pass all the rows of the "
+        "most recent run_batch error, unfiltered, and keep every row of that run in its place"
+    )
 
 
 def _batch_earlier_row(item: object) -> BatchRow:
@@ -3806,10 +3827,10 @@ class SparkRayClient(_Core):
         first such row is raised at the end, with ``results`` (one entry per row, None where there
         is no result) and ``rows`` (one BatchRow per row).
 
-        ``resume`` takes the ``rows`` of the most recent such error, all of them. Rows that have a
-        task keep it and are only read, also when other rows were corrected or appended; a row with
-        no clear answer is sent again exactly as before. A changed row that already has a task
-        raises ValueError.
+        ``resume`` takes the ``rows`` of the most recent such error, all of them: a gap raises
+        ValueError before anything is sent. Rows that have a task keep it and are only read, also
+        when other rows were corrected or appended; a row with no clear answer is sent again
+        exactly as before. A changed row that already has a task raises ValueError.
 
         ``retry_failed`` creates a new paid task for rows whose earlier task failed. Without it
         they report the same failure again. Each row creates at most one new task per call.

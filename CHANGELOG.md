@@ -6,7 +6,7 @@
 
 - Every error of a paid create carries `idempotency_key` (also a generated one) and `outcome_unknown`. Once the task exists, every error raised by `run`, including a cancellation and `KeyboardInterrupt`, carries `task_id`.
 - Errors of the paid `enhance_prompt` carry `idempotency_key` and `outcome_unknown`, and say what the same key returns.
-- `run_batch` errors carry `results` and `rows` (one `BatchRow` per row with `status`, `task_id` and `error`). `resume=` takes those rows back, or their `to_dict()` form, and continues without paying again for rows that have a task. `retry_failed=True` creates a new paid task for rows whose task failed, at most one per row and call. Corrected and added rows are found again by their content, also when `resume` has the rows of an older error.
+- `run_batch` errors carry `results` and `rows` (one `BatchRow` per row with `status`, `task_id` and `error`). `resume=` takes those rows back, or their `to_dict()` form, and continues without paying again for rows that have a task. `retry_failed=True` creates a new paid task for rows whose task failed, at most one per row and call. Corrected and added rows are found again by their content, also when `resume` has the rows of an older error. A `resume` with a gap, a repeated row or more rows than the batch raises `ValueError` before anything is sent.
 - `SparkRayEmailNotVerifiedError` and `SparkRayModelUnavailableError`, both subclasses of `SparkRayPermissionError`.
 
 ### Changed

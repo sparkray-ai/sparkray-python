@@ -589,10 +589,35 @@ class BatchTests(BothClients):
             first = self.batch_fails(kind, backend, sparkray.SparkRayTaskFailedError,
                                      rows("a", "BAD", "c"))
             before = (backend.quotes, len(backend.creates))
-            for changed in (rows("A", "BAD", "c"), rows("BAD", "a", "c"), rows("a", "BAD")):
+            for changed in (rows("A", "BAD", "c"), rows("BAD", "a", "c")):
                 with self.assertRaisesRegex(ValueError, "already has task sr_"):
                     self.batch(kind, backend, changed, resume=first.rows)
             self.assertEqual((backend.quotes, len(backend.creates)), before)
+
+    def test_filtered_or_surplus_rows_are_refused_before_anything_is_sent(self):
+        for kind in self.each():
+            backend = Backend(bad=["B"])
+            first = self.batch_fails(kind, backend, sparkray.SparkRayTaskFailedError,
+                                     rows("a", "B", "c"))
+            before = (backend.quotes, len(backend.creates))
+            a, b, c = first.rows
+            for resume, manifest, problem in (
+                ([b, c], rows("a", "B2", "c"), "row 0 is missing"),
+                ([a, c], rows("a", "B2", "c"), "row 1 is missing"),
+                ([row for row in first.rows if row.status == "failed"], rows("a", "B", "c"),
+                 "row 0 is missing"),
+                ([c.to_dict(), a.to_dict()], rows("a", "B2", "c"), "row 1 is missing"),
+                ([a, a, b], rows("a", "B2", "c"), "row 0 is listed twice"),
+                ([a, b, c], rows("a", "B2"), "3 rows, but this batch has 2"),
+            ):
+                with self.assertRaisesRegex(ValueError, problem) as raised:
+                    self.batch(kind, backend, manifest, resume=resume)
+                self.assertIn("most recent run_batch error, unfiltered", str(raised.exception))
+            self.assertEqual((backend.quotes, len(backend.creates)), before)
+
+            # The order of the entries does not matter, and rows may be added at the end.
+            done = self.batch(kind, backend, rows("a", "B2", "c", "d"), resume=[c, a, b])
+            self.assertEqual([item["taskId"] for item in done], ["sr_1", "sr_4", "sr_3", "sr_5"])
 
     def test_incomplete_resume_entries_are_refused(self):
         error = self.batch_fails("sync", Backend(bad=["BAD"]), sparkray.SparkRayTaskFailedError,
@@ -655,19 +680,17 @@ class BatchTests(BothClients):
 
     def test_rows_from_before_a_correction_do_not_pay_for_it_twice(self):
         for kind in self.each():
-            for stale in ("old rows", "row left out"):
-                backend = Backend(bad=["A", "B"])
-                first = self.batch_fails(kind, backend, sparkray.SparkRayTaskFailedError,
-                                         rows("A", "B"))
-                second = self.batch_fails(kind, backend, sparkray.SparkRayTaskFailedError,
-                                          rows("A2", "B"), resume=first.rows)
-                self.assertEqual(self.statuses(second), ["succeeded", "failed"])
-                self.assertEqual(backend.paid, ["A2"])
+            backend = Backend(bad=["A", "B"])
+            first = self.batch_fails(kind, backend, sparkray.SparkRayTaskFailedError,
+                                     rows("A", "B"))
+            second = self.batch_fails(kind, backend, sparkray.SparkRayTaskFailedError,
+                                      rows("A2", "B"), resume=first.rows)
+            self.assertEqual(self.statuses(second), ["succeeded", "failed"])
+            self.assertEqual(backend.paid, ["A2"])
 
-                resume = first.rows if stale == "old rows" else second.rows[1:]
-                done = self.batch(kind, backend, rows("A2", "B2"), resume=resume)
-                self.assertEqual(done[0]["taskId"], second.rows[0].task_id)
-                self.assertEqual(backend.paid, ["A2", "B2"])
+            done = self.batch(kind, backend, rows("A2", "B2"), resume=first.rows)
+            self.assertEqual(done[0]["taskId"], second.rows[0].task_id)
+            self.assertEqual(backend.paid, ["A2", "B2"])
 
     def test_equal_corrected_and_added_rows_each_get_their_own_task(self):
         for kind in self.each():
@@ -696,7 +719,7 @@ class BatchTests(BothClients):
             backend = Backend(bad=["B"])
             first = self.batch_fails(kind, backend, sparkray.SparkRayTaskFailedError,
                                      rows("a", "B"))
-            for resume in ([], first.rows[1:]):
+            for resume in ([], first.rows[:1]):
                 self.batch_fails(kind, backend, sparkray.SparkRayTaskFailedError, rows("a", "B"),
                                  resume=resume)
             self.assertEqual(len(backend.tasks), 2)

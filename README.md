@@ -376,10 +376,12 @@ except SparkRayError as error:
     )
 ```
 
-- Always pass all `rows` of the most recent error. Older ones do not know the tasks created since.
-  A row that was corrected or added after them is still found by its content and not paid for twice,
-  but a failed row that was redone since is reported as failed again. A row left out of `resume`
-  counts as new.
+- Always pass all `rows` of the most recent error, unfiltered. A gap or a repeated row raises
+  `ValueError` before anything is sent. Rows missing at the end cannot be told from added ones: they
+  count as new and can be paid for again.
+- Older `rows` do not know the tasks created since. A row that was corrected or added after them is
+  still found by its content and not paid for twice, but a failed row that was redone since is
+  reported as failed again.
 - `resume` keeps every row that has a task, even after other rows were corrected or appended, and
   sends a row with no clear answer again exactly as before. A row that has a task and was changed is
   refused. To continue in another process, save `[row.to_dict() for row in error.rows]` as JSON.
