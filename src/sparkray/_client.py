@@ -809,7 +809,7 @@ def _attach_create(error: BaseException, key: str, outcome: _CreateOutcome) -> N
         "second paid one"
     ) if outcome.unknown else ""
     if outcome.unknown and isinstance(error, SparkRayPriceChangedError):
-        advice = _attach_unsettled_price(error, key)
+        advice = _attach_unsettled_price(error, key, batch=outcome.batch)
     elif outcome.unknown and isinstance(
         error, SparkRayIdempotencyConflictError | SparkRayModelUnavailableError
     ):
@@ -823,13 +823,20 @@ def _attach_create(error: BaseException, key: str, outcome: _CreateOutcome) -> N
     _attach(error, advice, idempotency_key=key, task_id=None, outcome_unknown=outcome.unknown)
 
 
-def _attach_unsettled_price(error: SparkRayPriceChangedError, key: str) -> str:
+def _attach_unsettled_price(
+    error: SparkRayPriceChangedError, key: str, *, batch: bool
+) -> str:
     """Advice for a price change that leaves an earlier unanswered attempt open.
 
     The server looks the key up, then asks for the price. An attempt that is still on its way can be
     accepted at the old price in between.
     """
     error._recovery = (
+        "An earlier attempt got no answer and may have created the task. Wait a minute, then pass "
+        "these rows as resume=: the identical request is sent once more and returns an existing "
+        "task. Only if there is no task, the resume after that creates one at the new price. Do "
+        "not create the row's task yourself"
+    ) if batch else (
         "An earlier attempt got no answer and may have created the task. Wait a minute, then send "
         "the identical request once more (same input and expected_cost) with "
         f"idempotency_key={key!r}, or look for the task with list_tasks. Only if there is no task: "
@@ -2778,9 +2785,8 @@ class _Core:
                         and sent_at - row.unanswered_at < _UNANSWERED_SECONDS
                     ):
                         # The unanswered create of an earlier call may still be on its way.
-                        _attach(
-                            error, _attach_unsettled_price(error, job.key), outcome_unknown=True
-                        )
+                        advice = _attach_unsettled_price(error, job.key, batch=True)
+                        _attach(error, advice, outcome_unknown=True)
                     self._batch_create_failed(row, error, uncertain)
                     if row.status != "unknown":
                         row.unanswered_at = None
@@ -2790,6 +2796,11 @@ class _Core:
                         # The refused create may have used up its key: continue under the next one.
                         job.redo += 1
                         row.idempotency_key = job.key
+                        error._recovery = (
+                            "the price rose, and nothing was charged: review the new price, then "
+                            "pass these rows as resume=, which creates the row's task under a new "
+                            "key. Do not create it yourself"
+                        )
                     raise
                 row.task_id = created["taskId"]
                 row.status = "accepted"
@@ -2836,7 +2847,7 @@ class _Core:
                 "An earlier run of this batch already created a task for this row at another "
                 "price. Do not change batch_id: pass resume= with the rows of that run. Without "
                 "them, find the task with list_tasks, set task_id on this row and status to "
-                "'accepted', or to 'failed' if it failed, and pass resume= with these rows. "
+                "'accepted', also if it failed, and pass resume= with these rows. "
                 "retry_failed=True then creates a failed one again"
             )
             _attach(error, error._recovery, outcome_unknown=True)

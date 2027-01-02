@@ -584,6 +584,7 @@ class BatchTests(BothClients):
                 self.assertEqual(backend.keys.count(old), 1)
                 self.assertEqual(first.idempotency_key, old)
                 self.assertEqual(first.rows[0].idempotency_key, f"{old}-r1")
+                self.assertIn("pass these rows as resume=", first.recovery)
 
                 # Refused once more, this time before anything is stored: the next key again.
                 backend.create_script = [(409, "invalid_request", "no", None, "PRICE_CHANGED")]
@@ -624,7 +625,8 @@ class BatchTests(BothClients):
                                          rows("a"), resume=resume(first), **options)
                 self.assertEqual(self.statuses(early), ["unknown"])
                 self.assertTrue(early.outcome_unknown)
-                self.assertIn("Wait a minute", early.recovery)
+                self.assertIn("Wait a minute, then pass these rows as resume=", early.recovery)
+                self.assertNotIn("new key", early.recovery)
                 self.assertEqual(early.rows[0].idempotency_key, old)
                 now[0] += 1
                 settled = self.batch_fails(kind, backend, sparkray.SparkRayPriceChangedError,
@@ -719,6 +721,22 @@ class BatchTests(BothClients):
                 self.batch(kind, backend, rows("a"), resume=second.rows, **options)
                 self.assertEqual(backend.paid, ["a"])
 
+    def test_an_unknown_row_without_a_task_can_be_released_by_hand(self):
+        for kind in self.each():
+            backend = Backend(create_script=[UNAVAILABLE])
+            options = {"client_options": {"max_retries": 0}}
+            first = self.batch_fails(kind, backend, sparkray.SparkRayServerError, rows("a"),
+                                     **options)
+            backend.price = "0.30"
+            second = self.batch_fails(kind, backend, sparkray.SparkRayPriceChangedError,
+                                      rows("a"), resume=first.rows, **options)
+            self.assertEqual(self.statuses(second), ["unknown"])
+            saved = [row.to_dict() for row in second.rows]
+            saved[0]["status"] = "not_created"  # list_tasks showed no task
+            self.batch(kind, backend, rows("a"), resume=saved, **options)
+            self.assertEqual(backend.paid, ["a"])
+            self.assertEqual(backend.creates[-1][1]["expectedCost"], "0.30")
+
     def test_a_replay_after_a_refused_task_can_be_continued_as_the_error_says(self):
         # The price rose during submission, so the key belongs to a task that failed uncharged. A
         # replay without the rows of that run cannot know this.
@@ -732,7 +750,7 @@ class BatchTests(BothClients):
             for text in (str(blind), blind.recovery):
                 self.assertIn("find the task with list_tasks, set task_id on this row", text)
                 self.assertNotIn("identical request", text)
-            blind.rows[0].task_id, blind.rows[0].status = "sr_1", "failed"
+            blind.rows[0].task_id, blind.rows[0].status = "sr_1", "accepted"
             self.batch(kind, backend, rows("a"), resume=blind.rows, retry_failed=True)
             self.assertEqual(backend.paid, ["a"])
             self.assertEqual(len(backend.tasks), 2)

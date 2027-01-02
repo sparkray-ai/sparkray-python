@@ -401,8 +401,11 @@ except SparkRayError as error:
   rows were corrected with it or continued after a price change.
 - A replay without `resume` can end in `SparkRayIdempotencyConflictError` because the price changed
   since. Find the task of that row with `list_tasks`, set the row's `task_id`, and `status` to
-  `"accepted"`, or to `"failed"` if the task failed. Then pass the rows as `resume`, with
-  `retry_failed=True` to create a failed one again.
+  `"accepted"`, also if the task failed. Then pass the rows as `resume`, with `retry_failed=True` to
+  create a failed one again.
+- Keep every field of `to_dict()`. Without `unanswered_at`, a row that is `unknown` after a price change
+  has to wait again each time. If `list_tasks` shows that there is no task, set its `status` to
+  `"not_created"` to continue.
 - `not_created` means that this call created no task for the row. A row that was refused with 401,
   402, 403 or 429, or never sent, can still have a task from an earlier run whose `rows` were not
   passed. When the call meets a task of such a run, those rows are `unknown` instead. Before you
