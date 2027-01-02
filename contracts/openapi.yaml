@@ -65,8 +65,12 @@ info:
     **Price changes.** A task create or retry refused because the price rose (`code` 40901, or
     `error.reason` `PRICE_CHANGED` on `/v1/tasks` and `/v1/videos`) is final and was not charged. Quote
     again, confirm the new amount and create with a new `Idempotency-Key`. Do not resend the old key: it may
-    already be used up, and then it only leads back to the rejected task or to another 409. In a batch,
-    earlier rows of the same call may have started; read the batch first.
+    already be used up, and then it only leads back to the rejected task or to another 409.
+
+    There is one exception. If an earlier attempt with the same key got no usable answer (a lost connection,
+    a timeout, 502 or 503), that attempt may still create the task at the old price. Wait a minute, then
+    repeat the same request once with the old key, or look for the task. Use a new key only when there is no
+    task. In a batch, earlier rows of the same call may have started; read the batch first.
 servers:
   - url: https://api.sparkray.ai
     description: Production
@@ -1925,8 +1929,9 @@ components:
       description: >-
         `code` 409 (see `data.reason`; a create without a reason means the idempotency key was reused for a
         different request) or 40901 (price changed: the reservation would exceed `expectedCost`, or the price
-        rose during submission; nothing was charged). Do not retry automatically. After 40901, quote again,
-        confirm the new amount and use a new idempotency key.
+        rose during submission; this request was not charged). Do not retry automatically. After 40901, quote
+        again, confirm the new amount and use a new idempotency key. If an earlier attempt with the same key
+        got no answer, check first that it did not create the task.
       content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } }
     BatchConflict:
       description: >-
@@ -2078,7 +2083,8 @@ components:
               type: string
               description: >-
                 Present when the cause shares its `type` and `code` with another one. `PRICE_CHANGED` (409)
-                quote again, confirm the new amount as a plain decimal and use a new idempotency key.
+                quote again, confirm the new amount as a plain decimal and use a new idempotency key; if an
+                earlier attempt with the same key got no answer, check first that it did not create the task.
                 `IDEMPOTENCY_CONFLICT` (409)
                 the key belongs to a different request. `ASSET_UNAVAILABLE` (400) a referenced upload or asset
                 cannot be used; (409 on video content) the output is gone for good. `UNSUPPORTED_PARAMETER` (400)
