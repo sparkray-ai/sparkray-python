@@ -399,6 +399,10 @@ except SparkRayError as error:
 - Without `resume`, reuse the same rows and `batch_id` on replay. Changing either changes the
   idempotency keys and can pay for finished rows again, and so does replaying without `resume` after
   rows were corrected with it or continued after a price change.
+- A replay without `resume` can end in `SparkRayIdempotencyConflictError` because the price changed
+  since. Find the task of that row with `list_tasks`, set the row's `task_id`, and `status` to
+  `"accepted"`, or to `"failed"` if the task failed. Then pass the rows as `resume`, with
+  `retry_failed=True` to create a failed one again.
 - `not_created` means that this call created no task for the row. A row that was refused with 401,
   402, 403 or 429, or never sent, can still have a task from an earlier run whose `rows` were not
   passed. When the call meets a task of such a run, those rows are `unknown` instead. Before you

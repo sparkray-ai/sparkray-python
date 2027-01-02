@@ -13,7 +13,7 @@
 
 ### Changed
 
-- After a price change, `run_batch(resume=...)` creates the row under a new idempotency key, because the refused one may be used up. `rows` already carry the new key. A row whose create also got no answer stays `unknown` with its old key. `resume` sends that one again first, and moves on to a new key only when a minute has passed and there is no task.
+- After a price change, `run_batch(resume=...)` creates the row under a new idempotency key, because the refused one may be used up. `rows` already carry the new key. A row whose create also got no answer stays `unknown` with its old key. `resume` sends that one again first, and moves on to a new key only when that request was sent at least a minute after the lost one and there is no task. Rows saved without `unanswered_at` wait a minute as well.
 - A failed row no longer stops the rest of `run_batch`. Errors that would hit every row still stop new creates. The error of the first failed row is still the one raised, after the other rows are done.
 - Creating a task waits up to 40 seconds by default instead of 30, and `enhance_prompt` up to 50. An explicit `request_timeout_seconds` still applies to every request.
 - `task_id` on a failed create now only names a task that exists. The ID of a task the server refused is no longer reported there.
@@ -23,6 +23,7 @@
 - A low balance raises `SparkRayInsufficientBalanceError` again when creating a task: 402 responses are read by their code instead of their wording.
 - An unverified email address and a model the account cannot use are no longer reported as a missing key permission.
 - A 413 never sets `outcome_unknown`: no task was created, also when an earlier attempt of the same call got no clear answer.
+- When an attempt got no clear answer and the next one is refused because the key belongs to a different request or the model is not available, the error says to look for the task instead of sending the request again.
 - A price change after an attempt without a clear answer keeps `outcome_unknown` and says to look for the task before using a new key.
 - An `enhance_prompt` key that belongs to another rewrite raises `SparkRayIdempotencyConflictError` and no longer advises to wait and send it again.
 

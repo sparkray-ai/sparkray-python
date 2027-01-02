@@ -263,7 +263,8 @@ RECOVERY_BY_CODE: Mapping[int, str] = {
     40901: (
         "the price rose, and nothing was charged: quote again and review the new price. To accept "
         "it, create the task again with the new expectedCost under a new Idempotency-Key. Do not "
-        "send the old key again: it may be used up"
+        "send the old key again: it may be used up. If an earlier call with that key got no "
+        "answer, first wait a minute and look for its task"
     ),
     42901: (
         "too many active tasks: wait for a running task to finish before creating another. "
@@ -755,7 +756,8 @@ class _CreateOutcome:
     arrives, and a later definite refusal (a 429, a 401) says nothing about an earlier attempt.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, batch: bool = False) -> None:
+        self.batch = batch  # a row of run_batch, which settles its own key
         self.unknown = False
         self.task_id: str | None = None
         self.attempts = 0
@@ -808,6 +810,16 @@ def _attach_create(error: BaseException, key: str, outcome: _CreateOutcome) -> N
     ) if outcome.unknown else ""
     if outcome.unknown and isinstance(error, SparkRayPriceChangedError):
         advice = _attach_unsettled_price(error, key)
+    elif outcome.unknown and isinstance(
+        error, SparkRayIdempotencyConflictError | SparkRayModelUnavailableError
+    ):
+        # The same request is refused again, so it cannot bring back what the lost attempt created.
+        advice = error._recovery = (
+            "An earlier attempt got no answer and may have created the task. Wait a minute, then "
+            "look for it with list_tasks: sending this request again does not return it"
+        ) + ("" if outcome.batch else (
+            ". Only if there is no task: send a request that can be accepted, with a new key"
+        ))
     _attach(error, advice, idempotency_key=key, task_id=None, outcome_unknown=outcome.unknown)
 
 
@@ -2739,7 +2751,11 @@ class _Core:
                 # An uncertain create is only safe to send again exactly as it was sent.
                 row.expected_cost = earlier_cost or job.check.expected_cost
                 row.worst_case_usd = _usd_text(job.worst_case_usd)
-                outcome = _CreateOutcome()
+                outcome = _CreateOutcome(batch=True)
+                # The server looks the key up when the request arrives, and may take long to answer.
+                sent_at = self.wall_time()
+                if uncertain and row.unanswered_at is None:
+                    row.unanswered_at = sent_at  # unknown, but not later than this
                 try:
                     created = yield (
                         "create_row",
@@ -2754,13 +2770,12 @@ class _Core:
                 except BaseException as error:
                     if isinstance(error, SparkRayIdempotencyConflictError) and not uncertain:
                         job.found_earlier_run = True
-                    now = self.wall_time()
                     if getattr(error, "outcome_unknown", False):
-                        row.unanswered_at = now
+                        row.unanswered_at = self.wall_time()
                     elif (
                         isinstance(error, SparkRayPriceChangedError)
                         and row.unanswered_at is not None
-                        and now - row.unanswered_at < _UNANSWERED_SECONDS
+                        and sent_at - row.unanswered_at < _UNANSWERED_SECONDS
                     ):
                         # The unanswered create of an earlier call may still be on its way.
                         _attach(
@@ -2817,13 +2832,14 @@ class _Core:
             # The key covers this row's content, so only the price can differ: a task exists.
             row.status = "unknown"
             row.expected_cost = None
-            _attach(
-                error,
+            error._recovery = (
                 "An earlier run of this batch already created a task for this row at another "
-                "price. Do not change batch_id: pass resume= with the rows of that run, or find "
-                "the task with list_tasks",
-                outcome_unknown=True,
+                "price. Do not change batch_id: pass resume= with the rows of that run. Without "
+                "them, find the task with list_tasks, set task_id on this row and status to "
+                "'accepted', or to 'failed' if it failed, and pass resume= with these rows. "
+                "retry_failed=True then creates a failed one again"
             )
+            _attach(error, error._recovery, outcome_unknown=True)
         elif getattr(error, "outcome_unknown", False) or (
             # Refused before the earlier create was looked up. The input and the price are checked
             # after it, so the server's 400 or a changed price proves that it left no task (the
@@ -2841,7 +2857,7 @@ class _Core:
 # ── Local batches ─────────────────────────────────────────────────────────
 
 BATCH_ROW_STATUSES = frozenset({"not_created", "unknown", "accepted", "succeeded", "failed"})
-_BATCH_KEY = re.compile(r"(batch-[0-9a-f]{64}-\d+)(?:-r([1-9]\d?))?")
+_BATCH_KEY = re.compile(r"(batch-[0-9a-f]{64}-\d+)(?:-r([1-9]\d{0,5}))?")
 
 
 @dataclass

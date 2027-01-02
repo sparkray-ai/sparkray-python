@@ -227,6 +227,27 @@ class CreateErrorTests(BothClients):
                 self.assertNotIn("may have been created", str(error))
                 self.assertEqual(len(backend.keys), 3 if step is LIMITED else 1)
 
+    def test_a_refusal_that_repeats_does_not_advise_to_send_a_lost_create_again(self):
+        for kind in self.each():
+            for refusal, error_class in (
+                ((409, "invalid_request", "use a new idempotency key for a different request"),
+                 sparkray.SparkRayIdempotencyConflictError),
+                ((403, "forbidden", "This model isn't available on this account."),
+                 sparkray.SparkRayModelUnavailableError),
+            ):
+                error = self.run_fails(kind, Backend(create_script=[refusal]), error_class)
+                self.assertFalse(error.outcome_unknown)
+                self.assertNotIn("earlier attempt", str(error))
+
+                backend = Backend(create_script=[ConnectionResetError("reset"), refusal])
+                error = self.run_fails(kind, backend, error_class)
+                self.assertTrue(error.outcome_unknown)
+                self.assertEqual(len(backend.keys), 2)
+                for text in (str(error), error.message, error.recovery):
+                    self.assertIn("Wait a minute, then look for it with list_tasks", text)
+                    self.assertIn("with a new key", text)
+                    self.assertNotIn("identical request", text)
+
     def test_a_price_change_leaves_an_unanswered_attempt_open(self):
         # The server looks the key up, then asks for the price. The first attempt can be accepted in
         # between, so the refusal of the second one proves nothing about it.
@@ -258,6 +279,8 @@ class CreateErrorTests(BothClients):
                                            sparkray.SparkRayPriceChangedError, **again)
                     self.assertFalse(settled.outcome_unknown)
                     self.assertIn("new Idempotency-Key", settled.recovery)
+                    self.assertIn("If an earlier call with that key got no answer, first wait a "
+                                  "minute and look for its task", settled.recovery)
                 else:
                     self.assertEqual(call(kind, backend, "create_task", **again)["taskId"], "sr_1")
 
@@ -637,6 +660,93 @@ class BatchTests(BothClients):
             backend.price = "0.30"
             self.batch(kind, backend, rows("a"), resume=error.rows)
             self.assertEqual(backend.paid, ["a"])
+
+    def test_a_slow_price_refusal_counts_the_minute_from_when_it_was_sent(self):
+        # The server looks the key up when the request arrives. The lost create is stored after
+        # that, while the price is still being asked for.
+        for kind in self.each():
+            now = [1_000_000.0]
+            options = {"client_options": {"wall_time": lambda now=now: now[0], "max_retries": 0}}
+            backend = Backend(create_script=[UNAVAILABLE])
+            first = self.batch_fails(kind, backend, sparkray.SparkRayServerError, rows("a"),
+                                     **options)
+            lost = backend.creates[0]
+            now[0] += 35
+
+            def slow(method, url, headers, body, timeout, backend=backend, now=now):
+                answer = backend(method, url, headers, body, timeout)
+                if url.endswith("/v1/tasks"):
+                    now[0] += 25
+                return answer
+
+            backend.create_script = [(409, "invalid_request", "no", None, "PRICE_CHANGED")]
+            second = self.batch_fails(kind, slow, sparkray.SparkRayPriceChangedError, rows("a"),
+                                      resume=first.rows, **options)
+            self.assertEqual(self.statuses(second), ["unknown"])
+            self.assertTrue(second.outcome_unknown)
+            backend.create(*lost)
+            backend.price = "0.30"
+            self.batch(kind, backend, rows("a"), resume=second.rows, **options)
+            self.assertEqual(backend.paid, ["a"])
+
+    def test_rows_saved_without_the_time_of_the_lost_create_wait_a_minute_too(self):
+        for kind in self.each():
+            for late in (True, False):
+                now = [1_000_000.0]
+                options = {"client_options": {"wall_time": lambda now=now: now[0],
+                                              "max_retries": 0}}
+                backend = Backend(create_script=[UNAVAILABLE])
+                first = self.batch_fails(kind, backend, sparkray.SparkRayServerError, rows("a"),
+                                         **options)
+                lost = backend.creates[0]
+                saved = [{name: value for name, value in row.to_dict().items()
+                          if name != "unanswered_at"} for row in first.rows]
+                backend.price = "0.30"
+                now[0] += 5
+                second = self.batch_fails(kind, backend, sparkray.SparkRayPriceChangedError,
+                                          rows("a"), resume=saved, **options)
+                self.assertEqual(self.statuses(second), ["unknown"])
+                self.assertEqual(second.rows[0].unanswered_at, now[0])
+                now[0] += 60
+                if late:
+                    backend.price = "0.20"
+                    backend.create(*lost)
+                    backend.price = "0.30"
+                else:
+                    second = self.batch_fails(kind, backend, sparkray.SparkRayPriceChangedError,
+                                              rows("a"), resume=second.rows, **options)
+                    self.assertEqual(self.statuses(second), ["not_created"])
+                self.batch(kind, backend, rows("a"), resume=second.rows, **options)
+                self.assertEqual(backend.paid, ["a"])
+
+    def test_a_replay_after_a_refused_task_can_be_continued_as_the_error_says(self):
+        # The price rose during submission, so the key belongs to a task that failed uncharged. A
+        # replay without the rows of that run cannot know this.
+        for kind in self.each():
+            backend = Backend(create_script=["price rose"])
+            self.batch_fails(kind, backend, sparkray.SparkRayPriceChangedError, rows("a"))
+            backend.price = "0.30"
+            blind = self.batch_fails(kind, backend, sparkray.SparkRayIdempotencyConflictError,
+                                     rows("a"))
+            self.assertEqual(self.statuses(blind), ["unknown"])
+            for text in (str(blind), blind.recovery):
+                self.assertIn("find the task with list_tasks, set task_id on this row", text)
+                self.assertNotIn("identical request", text)
+            blind.rows[0].task_id, blind.rows[0].status = "sr_1", "failed"
+            self.batch(kind, backend, rows("a"), resume=blind.rows, retry_failed=True)
+            self.assertEqual(backend.paid, ["a"])
+            self.assertEqual(len(backend.tasks), 2)
+
+    def test_resume_accepts_a_key_with_a_high_number(self):
+        for kind in self.each():
+            backend = Backend()
+            backend.price = "0.20"
+            first = self.batch_fails(kind, Backend(create_script=["price rose"]),
+                                     sparkray.SparkRayPriceChangedError, rows("a"))
+            row = first.rows[0]
+            row.idempotency_key = row.idempotency_key.removesuffix("-r1") + "-r120"
+            self.batch(kind, backend, rows("a"), resume=[row.to_dict()])
+            self.assertEqual(backend.keys, [row.idempotency_key])
 
     def test_an_unclear_create_is_resent_exactly_as_it_was(self):
         for kind in self.each():
