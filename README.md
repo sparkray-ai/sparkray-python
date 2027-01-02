@@ -384,9 +384,10 @@ except SparkRayError as error:
   still found by its content and not paid for twice, but a failed row that was redone since is
   reported as failed again.
 - `resume` keeps every row that has a task, even after other rows were corrected or appended, and
-  sends a row with no clear answer again exactly as before. If that is answered with 400, the row has
-  no task and can be corrected. A row that has a task and was changed is refused. To continue in
-  another process, save `[row.to_dict() for row in error.rows]` as JSON.
+  sends a row with no clear answer again exactly as before. If SparkRay refuses that with 400, the
+  row has no task and can be corrected. A 400 from a proxy in between proves nothing and leaves the
+  row `unknown`. A row that has a task and was changed is refused. To continue in another process,
+  save `[row.to_dict() for row in error.rows]` as JSON.
 - `retry_failed=True` creates a new paid task for rows whose task failed, at most one per row and
   call. Without it they report the same failure again.
 - `max_total_cost_usd` bounds the whole batch, including tasks kept from `resume`.

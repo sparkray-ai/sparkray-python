@@ -22,12 +22,23 @@ FORBIDDEN = (403, "forbidden", "operation not available to this API key")
 LOW_BALANCE = (402, "insufficient_balance", "Your balance is too low for this request.")
 LIMITED = (429, "rate_limit_exceeded", "rate limit exceeded")
 UNAVAILABLE = (503, "task_creation_failed", "could not reserve task balance")
+# What a proxy or CDN answers with its own 400. The request never reached the server.
+PROXY_400 = (
+    b"<html><body><h1>400 Bad Request</h1></body></html>",
+    b"",
+    b'{"message":"Bad Request"}',
+    b'{"code":400,"message":"Bad Request"}',
+    b'{"code":400,"msg":"Bad Request"}',
+    b'{"error":"Bad Request"}',
+    b'{"error":{"code":400,"message":"Bad Request","status":"INVALID_ARGUMENT"}}',
+    b'{"error":{"code":"BadRequest","message":"Bad Request"}}',
+)
 
 
 class Backend:
     """Creates, replays, quotes and polls. ``create_script`` overrides the next creates in order:
-    an exception is raised after the task is stored, a tuple is an error before it, "garbled"
-    answers 202 with a broken body, None behaves normally."""
+    an exception is raised after the task is stored, a tuple is an error before it, bytes are the
+    body of a proxy's own 400, "garbled" answers 202 with a broken body, None behaves normally."""
 
     def __init__(self, *, bad=(), price="0.20", create_script=(), poll_error=None):
         self.bad = set(bad)
@@ -81,6 +92,8 @@ class Backend:
         step = self.create_script.pop(0) if self.create_script else None
         if isinstance(step, tuple):
             return self.error(*step)
+        if isinstance(step, bytes):
+            return 400, {}, step
         digest = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
         if key in self.by_key:
             task_id, stored = self.by_key[key]
@@ -514,6 +527,40 @@ class BatchTests(BothClients):
             second = self.batch_fails(kind, backend, sparkray.SparkRayInvalidRequestError,
                                       rows("b"), resume=first.rows)
             self.assertEqual(self.statuses(second), ["unknown"])
+
+    def test_a_400_from_a_proxy_does_not_settle_an_uncertain_row(self):
+        for kind in self.each():
+            for body in PROXY_400:
+                options = {"client_options": {"max_retries": 0}}
+                backend = Backend(create_script=[TimeoutError()])  # created, but the answer is lost
+                first = self.batch_fails(kind, backend, sparkray.SparkRayTimeoutError, rows("a"),
+                                         **options)
+                backend.create_script = [body]
+                second = self.batch_fails(kind, backend, sparkray.SparkRayInvalidRequestError,
+                                          rows("a"), resume=first.rows, **options)
+                self.assertEqual(self.statuses(second), ["unknown"], body)
+                with self.assertRaisesRegex(ValueError, "no clear answer"):
+                    self.batch(kind, backend, rows("A"), resume=second.rows, **options)
+                self.batch(kind, backend, rows("a"), resume=second.rows, **options)
+                self.assertEqual(backend.paid, ["a"], body)
+
+                # A new row that never had an unclear answer is refused as before.
+                fresh = self.batch_fails(kind, Backend(create_script=[body]),
+                                         sparkray.SparkRayInvalidRequestError, rows("a"), **options)
+                self.assertEqual(self.statuses(fresh), ["not_created"], body)
+
+    def test_a_400_from_a_proxy_does_not_hide_the_task_of_an_earlier_run(self):
+        for kind in self.each():
+            for body in PROXY_400:
+                backend = Backend()
+                self.batch(kind, backend, rows("a", "b"))
+                backend.create_script = [None, body]
+                error = self.batch_fails(kind, backend, sparkray.SparkRayInvalidRequestError,
+                                         rows("a", "b"))
+                self.assertEqual(self.statuses(error), ["succeeded", "unknown"], body)
+                with self.assertRaisesRegex(ValueError, "no clear answer"):
+                    self.batch(kind, backend, rows("a", "B"), resume=error.rows)
+                self.assertEqual(backend.paid, ["a", "b"], body)
 
     def test_an_error_that_would_hit_every_row_stops_new_creates(self):
         for kind in self.each():

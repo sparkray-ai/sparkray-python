@@ -45,6 +45,7 @@ from collections import deque
 from collections.abc import (
     AsyncIterator,
     Callable,
+    Collection,
     Coroutine,
     Generator,
     Iterable,
@@ -294,6 +295,7 @@ class SparkRayApiError(SparkRayError, RuntimeError):
 
     default_recovery = ""
     _recovery: str | None = None
+    _from_server = False  # SparkRay wrote this answer, not a proxy in between
 
     def __init__(
         self,
@@ -659,6 +661,22 @@ def _status_from_code(code: object, fallback: int) -> int:
     if 10000 <= code < 60000:
         return code // 100
     return fallback
+
+
+def _is_server_error(payload: object) -> bool:
+    """Whether an error body has one of SparkRay's two formats. A ``code`` alone is not enough:
+    a gateway may answer ``{"code": 400, "message": "Bad Request"}`` on its own."""
+    if not isinstance(payload, Mapping):
+        return False
+    error = payload.get("error")
+    if isinstance(error, Mapping):
+        texts = (error.get("type"), error.get("code"))
+    else:
+        code = payload.get("code")
+        if isinstance(code, bool) or not isinstance(code, int):
+            return False
+        texts = (payload.get("msg"), payload.get("request_id"))
+    return all(isinstance(text, str) and text for text in texts)
 
 
 def _error_class(
@@ -2734,9 +2752,9 @@ class _Core:
             )
         elif getattr(error, "outcome_unknown", False) or (
             # Refused before the earlier create was looked up. The input and the price are checked
-            # after it, so a 400 or a changed price proves that it left no task.
+            # after it, so the server's 400 or a changed price proves that it left no task.
             uncertain
-            and getattr(error, "status", None) != 400
+            and not _refused_by_server(error, {400})
             and not isinstance(error, SparkRayPriceChangedError)
         ):
             row.status = "unknown"
@@ -2990,11 +3008,17 @@ def _stops_batch(job: _BatchJob, error: BaseException) -> bool:
     )
 
 
+def _refused_by_server(error: BaseException | None, statuses: Collection[int]) -> bool:
+    """Whether SparkRay itself refused the request with one of ``statuses``. The same status from
+    a proxy in between says nothing about the key: the server never saw the request."""
+    return isinstance(error, SparkRayApiError) and error.status in statuses and error._from_server
+
+
 def _has_no_task(error: BaseException | None) -> bool:
     """Whether a refused create proves that its key has no task: the server looks the key up
     before it checks the request, the price and the number of active tasks."""
-    return isinstance(error, SparkRayConcurrencyLimitError) or (
-        isinstance(error, SparkRayApiError) and error.status in _ROW_REFUSED_HTTP
+    return isinstance(error, SparkRayConcurrencyLimitError) or _refused_by_server(
+        error, _ROW_REFUSED_HTTP
     )
 
 
@@ -4330,7 +4354,7 @@ class SparkRayClient(_Core):
         cls = _error_class(effective, code, text, pricing=pricing)
         if cls is SparkRayMissingCapabilityError and capability:
             text = f"{text} (this API key lacks the {capability} permission)"
-        return cls(
+        error = cls(
             text,
             status=status,
             code=code,
@@ -4344,6 +4368,8 @@ class SparkRayClient(_Core):
             capability=capability,
             task_id=_header(headers, TASK_ID_HEADER),
         )
+        error._from_server = _is_server_error(payload)
+        return error
 
     def _request(
         self,
